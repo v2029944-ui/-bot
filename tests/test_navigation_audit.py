@@ -45,31 +45,34 @@ def test_switch_to_another_team_explicitly_cancels_edit_without_touching_draft(r
     assert first.db.execute("SELECT post FROM drafts WHERE id=1").fetchone()[0] == "Первый вариант"
 
 
-def test_current_admin_menu_replaces_team_menus_and_displays_clear_scope(runtime, monkeypatch):
+def test_admin_navigation_stays_in_one_message_across_team_and_review_screens(runtime, monkeypatch):
     ad, _ = runtime
     core.db.execute("DELETE FROM max_ui")
     core.db.commit()
     first = spaces.get(create(ad)["id"])
-    second = spaces.get(create(ad, 22, -102)["id"])
     seed(first)
     api = Api()
-    connect(monkeypatch, api, [ad, first.memory["ADAPTERS"]["max"], second.memory["ADAPTERS"]["max"]])
+    connect(monkeypatch, api, [ad, first.memory["ADAPTERS"]["max"]])
 
-    def press(payload, mid=None):
+    run(ad.handle({"update_type": "bot_started", "user": {"user_id": 1}}))
+    mid = f"m{api.n}"
+    for payload, heading in (
+        ("w:0:m:spaces", "Команды и люди"),
+        (f"w:0:m:space:{first.id}", f"Пространство: {first.name}"),
+        (f"w:{first.id}:m:people", "Люди"),
+        ("w:0:m:admin", "Управление ботом"),
+        ("w:0:m:pending:all:0", "На проверке во всех пространствах"),
+        ("w:0:m:admin", "Управление ботом"),
+    ):
         run(ad.handle(callback(1, payload, mid)))
-        return f"m{api.n}", api.of("POST")[-1][3]
-
-    inbox_mid, inbox = press("w:0:m:pending:all")
-    assert "Пространство: Основное" not in inbox["text"]
-    assert any(first.name in button["text"] for button in buttons(inbox))
-    card_mid, card = press(f"w:0:m:space:{first.id}")
-    assert card["text"].startswith(f"Пространство: {first.name}")
-    first_mid, _ = press(f"w:{first.id}:m:people", card_mid)
-    second_mid, _ = press(f"w:{second.id}:m:people")
-    home_mid, _ = press("w:0:m:admin")
-    deleted = [request[2]["message_id"] for request in api.of("DELETE")]
-    assert deleted == [card_mid, first_mid, second_mid]
-    assert home_mid not in deleted and inbox_mid not in deleted
+        assert heading in api.messages[mid]["text"]
+    assert len(api.of("POST")) == 1
+    assert all(call[2]["message_id"] == mid for call in api.of("PUT"))
+    assert not api.of("DELETE")
+    assert ad._ui("1")["menu"] == mid
+    assert ad._ui("review-inbox:1")["menu"] is None
+    with spaces.enter(first):
+        assert first.memory["ADAPTERS"]["max"]._ui("1")["menu"] is None
 
 
 def test_sender_with_multiple_teams_sends_without_a_picker(runtime, monkeypatch):
