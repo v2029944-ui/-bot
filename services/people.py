@@ -283,7 +283,7 @@ async def people_menu(adapter: core.Adapter, act: str, parts: list[str], uid: st
             return "Неизвестная роль.", None
         core._add_person(adapter, uid, r["name"], role)
         try:  # единственное сообщение незнакомцу: доступ открыт
-            await adapter.notify(uid, core.ACCESS_WELCOME[role])
+            await adapter.send_menu(uid, core.ACCESS_WELCOME[role], None)
         except Exception:
             core.log.warning("не удалось сообщить %s о доступе", uid, exc_info=True)
         return f"✅ {who} добавлен: {core.ROLE_NAME[role]}.", None

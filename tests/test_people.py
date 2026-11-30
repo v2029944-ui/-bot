@@ -36,7 +36,8 @@ def test_admin_approves_as_employee():
     run(core.unknown_user(a, "77", "Иван"))
     text, _ = menu(a, "1", "m:acc:emp:77")
     assert "добавлен" in text and "77" in a.allowed and "77" not in a.approvers
-    assert a.sent("menu") and a.sent("menu")[-1][1] == "77"  # единственное сообщение: доступ открыт
+    welcome = [message for message in a.sent("menu") if message[1] == "77"]
+    assert len(welcome) == 1 and welcome[0][3] is None
     assert "уже обработана" in menu(a, "1", "m:acc:emp:77")[0]  # повторное нажатие безвредно
     assert core.db.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
 
