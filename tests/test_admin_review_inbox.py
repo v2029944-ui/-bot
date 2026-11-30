@@ -138,25 +138,68 @@ def test_global_callbacks_open_matching_drafts_without_switching_inbox_route(run
     assert second.name in api.of("POST")[-1][3]["text"]
 
 
-def test_review_open_and_refresh_replace_source_menu_after_success(runtime, monkeypatch):
+def test_review_open_and_rapid_refresh_edit_one_message_even_when_delete_is_denied(runtime, monkeypatch, request):
+    import asyncio
+
+    import httpx
+
     ad, _ = runtime
     core.db.execute("DELETE FROM max_ui")
     core.db.commit()
-    api = Api()
+    request.addfinalizer(lambda: ad._ui_set("review-inbox:1", menu=None))
+
+    class ApiWithoutDelete(Api):
+        async def handler(self, request):
+            if request.method == "DELETE":
+                return httpx.Response(200, json={"success": False})
+            return await super().handler(request)
+
+    api = ApiWithoutDelete()
     connect(monkeypatch, api, [ad])
 
-    def press(payload, mid=None):
-        run(ad.handle(callback(1, payload, mid)))
-        return f"m{api.n}", api.of("POST")[-1][3]
+    async def scenario():
+        await ad.handle(callback(1, "w:0:m:admin"))
+        home = f"m{api.n}"
+        action = next(button["payload"] for button in buttons(api.messages[home]) if button["text"] == "📋 На проверке")
+        await ad.handle(callback(1, action, home))
+        refresh = next(button["payload"] for button in buttons(api.messages[home]) if "Обновить список" in button["text"])
+        await asyncio.gather(*(ad.handle(callback(1, refresh, home)) for _ in range(6)))
+        assert len(api.of("POST")) == 1
+        assert [req[2]["message_id"] for req in api.of("PUT")] == [home] * 7
+        assert ad._ui("review-inbox:1")["menu"] == home
+        assert ad._ui("1")["menu"] is None
 
-    home, menu = press("w:0:m:admin")
-    action = next(button["payload"] for button in buttons(menu) if button["text"] == "На проверке")
-    queue, body = press(action, home)
-    refresh = next(button["payload"] for button in buttons(body) if "Обновить список" in button["text"])
-    newest, _ = press(refresh, queue)
-    assert [req[2]["message_id"] for req in api.of("DELETE")] == [home, queue]
+        api.messages["old-list"] = dict(api.messages[home])
+        await ad.handle(callback(1, refresh, "old-list"))
+        assert len(api.of("POST")) == 1
+        assert not buttons(api.messages["old-list"])
+        assert ad._ui("review-inbox:1")["menu"] == home
 
-    latest, _ = press(refresh, "stale-queue-from-before-restart")
-    assert [req[2]["message_id"] for req in api.of("DELETE")][-2:] == [newest, "stale-queue-from-before-restart"]
-    assert ad._ui("review-inbox:1")["menu"] == latest
-    ad._ui_set("review-inbox:1", menu=None)
+    run(scenario())
+
+
+def test_review_recreates_missing_message_but_does_not_post_when_edit_denied(runtime, monkeypatch, request):
+    import httpx
+
+    ad, _ = runtime
+    core.db.execute("DELETE FROM max_ui")
+    core.db.commit()
+    ad._ui_set("review-inbox:1", menu="gone")
+    request.addfinalizer(lambda: ad._ui_set("review-inbox:1", menu=None))
+
+    class EditApi(Api):
+        status = 404
+
+        async def handler(self, request):
+            if request.method == "PUT":
+                return httpx.Response(self.status, json={"success": False})
+            return await super().handler(request)
+
+    api = EditApi()
+    connect(monkeypatch, api, [ad])
+    run(ad.handle(callback(1, "w:0:m:pending:all:0", "gone")))
+    assert len(api.of("POST")) == 1
+    api.status = 403
+    run(ad.handle(callback(1, "w:0:m:pending:all:0", "m1")))
+    assert ad._ui("review-inbox:1")["menu"] == "m1"
+    assert sum("На проверке во всех пространствах" in post[3]["text"] for post in api.of("POST")) == 1

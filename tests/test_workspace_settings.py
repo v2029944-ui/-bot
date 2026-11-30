@@ -135,7 +135,7 @@ def test_common_inbox_shortcut_keeps_source_card_and_selected_space(runtime, mon
 
     monkeypatch.setattr(max_.Max, "call", call)
     monkeypatch.setattr(max_.Max, "_delete", delete)
-    monkeypatch.setattr(max_.Max, "_send", send)
+    monkeypatch.setattr(max_.Max, "_send_inner", send)
     monkeypatch.setattr(max_.Max, "send_menu", MAX_SEND_MENU)
     ad._confirmations()[("max", "1")] = ("d:okyes:1:1:nonce",)
     ad._ui_set("1", menu="root-confirmation")
