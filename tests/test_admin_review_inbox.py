@@ -179,7 +179,7 @@ def test_review_open_and_rapid_refresh_edit_one_message_even_when_delete_is_deni
     run(scenario())
 
 
-def test_review_recreates_missing_message_but_does_not_post_when_edit_denied(runtime, monkeypatch, request):
+def test_review_recreates_missing_or_uneditable_message(runtime, monkeypatch, request):
     import httpx
 
     ad, _ = runtime
@@ -192,7 +192,7 @@ def test_review_recreates_missing_message_but_does_not_post_when_edit_denied(run
         status = 404
 
         async def handler(self, request):
-            if request.method == "PUT":
+            if request.method == "PUT" and self.status != 200:
                 return httpx.Response(self.status, json={"success": False})
             return await super().handler(request)
 
@@ -201,9 +201,13 @@ def test_review_recreates_missing_message_but_does_not_post_when_edit_denied(run
     run(ad.handle(callback(1, "w:0:m:pending:all:0", "gone")))
     assert len(api.of("POST")) == 1
     api.status = 403
-    run(ad.handle(callback(1, "w:0:m:pending:all:0", "m1")))
-    assert ad._ui("review-inbox:1")["menu"] == "m1"
-    assert sum("На проверке во всех пространствах" in post[3]["text"] for post in api.of("POST")) == 1
+    run(ad.handle(callback(1, "w:0:m:pending:all", "draft-card")))
+    assert ad._ui("review-inbox:1")["menu"] == "m2"
+    assert [call[2]["message_id"] for call in api.of("DELETE")] == ["m1"]
+    api.status = 200
+    run(ad.handle(callback(1, "w:0:m:pending:all:0", "m2")))
+    assert len(api.of("POST")) == 2
+    assert [call[2]["message_id"] for call in api.of("PUT")] == ["m2"]
 
 
 
@@ -252,6 +256,13 @@ def test_bulk_clear_requires_admin_and_only_discards_the_confirmed_revisions(run
         await ad.handle(callback(1, cancelled, mid))
         assert "Подтверждение устарело" in api.messages[mid]["text"]
 
+        left_screen = await confirm_button()
+        await ad.handle(callback(1, "w:0:m:admin", mid))
+        assert api.messages[mid]["text"] == "Управление ботом"
+        await ad.handle(callback(1, left_screen, mid))
+        assert "Подтверждение устарело" in api.messages[mid]["text"]
+        assert first.db.execute("SELECT COUNT(*) FROM drafts WHERE status='deleted'").fetchone()[0] == 0
+
         confirmed = await confirm_button()
         draft(first.db, 10, "Новый черновик", 10)
         first.db.execute("UPDATE drafts SET attempts=2 WHERE id=2")
@@ -272,5 +283,35 @@ def test_bulk_clear_requires_admin_and_only_discards_the_confirmed_revisions(run
         assert {"m1", "m2"} <= set(api.mids("DELETE"))
         assert {"m3", "m4", mid} <= set(api.messages)
         assert len(api.of("POST")) == 5
+
+    run(scenario())
+
+
+
+def test_archiving_waits_for_terminal_card_cleanup(runtime, monkeypatch):
+    ad, _ = runtime
+    child = spaces.get(create(ad)["id"])
+    own = child.memory["ADAPTERS"]["max"]
+    api = ReviewApi()
+    connect(monkeypatch, api, [ad, own])
+    draft(child.db, 1, "Черновик команды", 1)
+
+    async def archive():
+        _, rows = await core.on_menu(ad, "1", f"m:space_archive:{child.id}")
+        result, _ = await core.on_menu(ad, "1", rows[0][0][1])
+        return result
+
+    async def scenario():
+        with spaces.enter(child):
+            await own.send_for_approval("1", 1, None, "Черновик для проверки")
+            card = f"m{api.n}"
+            core._set(1, status="deleted")
+        assert "ещё убирает закрытые карточки" in await archive()
+        assert child.id in spaces.OPEN and card in api.messages
+        with spaces.enter(child):
+            await own.cleanup_stale_buttons()
+        assert card not in api.messages
+        assert "перемещено в архив" in await archive()
+        assert child.id not in spaces.OPEN
 
     run(scenario())

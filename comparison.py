@@ -27,6 +27,23 @@ class Options(str):
         return obj
 
 
+def strip_review_labels(text, draft):
+    text = spaces.strip_review_workspace_heading(text)
+    if not text.startswith("Модель: "):
+        return text
+    models = set(config()["models"])
+    models.add(draft.get("selected_model"))
+    models.update(option.get("model") for option in json.loads(draft.get("candidates") or "[]"))
+    labels = {f"Модель: {model}" for model in models if model}
+    while text:
+        first, separator, rest = text.partition("\n")
+        body = rest.lstrip("\r\n")
+        if first.strip() not in labels or (separator and body == rest):
+            break
+        text = body
+    return text
+
+
 def config():
     import ops
     c = json.loads(ops.get_setting("model_comparison", '{"enabled":false,"models":[]}'))

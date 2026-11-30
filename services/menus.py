@@ -187,6 +187,8 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
     uid = str(user_id)
     if not core.is_member(adapter, uid):
         return "⛔ У вас нет прав.", None
+    if not spaces.is_review_inbox(payload):
+        spaces.clear_review_confirmation(uid)
     if payload == "m:admin" and not core.is_admin(adapter, uid):
         return "⛔ Меню доступно только администратору.", None
     if payload == "m:cancel" or payload.startswith("m:cancel:"):
@@ -574,6 +576,7 @@ async def on_text(adapter: core.Adapter, user_id, text: str) -> bool:
     uid, t = str(user_id), text.strip()
     cmd = t.split(maxsplit=1)[0].split("@")[0].lower() if t.startswith("/") else ""
     if cmd == "/status":
+        spaces.clear_review_confirmation(uid)
         if not core.is_member(adapter, uid):
             return False
         message, rows = await status_view(adapter, uid)

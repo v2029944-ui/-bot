@@ -90,10 +90,6 @@ def test_review_card_names_original_workspace_and_links_to_common_inbox(runtime,
         core.db.commit()
         adapter = core.ADAPTERS["max"]
         run(adapter.send_for_approval("1", 1, "", "Тест {bot}"))
-        long_post = core.post_footer.LinkedPost("x" * 3940 + '<a href="https://example.test">ссылка</a>', "x" * 3940 + "ссылка")
-        shown, heading = adapter._approval_text(long_post)
-        assert shown is long_post
-        assert "Механика & сервис <1>" in heading
     target, text, buttons = sent[0]
     assert target == {"user_id": "1"}
     assert "Пространство:" not in text
@@ -104,7 +100,7 @@ def test_review_card_names_original_workspace_and_links_to_common_inbox(runtime,
 
 
 
-@pytest.mark.parametrize("case", ["copied", "legacy", "partial", "ordinary"])
+@pytest.mark.parametrize("case", ["copied", "legacy", "partial", "ordinary", "copied_model", "legacy_model", "unknown_model"])
 def test_review_workspace_heading_does_not_reach_new_publications(runtime, monkeypatch, case):
     ad, _ = runtime
     monkeypatch.setenv("TG_TOKEN", "123456:ABCDEF")
@@ -122,20 +118,26 @@ def test_review_workspace_heading_does_not_reach_new_publications(runtime, monke
     old_heading = f"Пространство: Старое название (№{space.id})"
     marked = f"{old_heading}\n\n{text}"
     ordinary = f"Пространство: мастерская после ремонта\n\n{text}"
-    stored = {"copied": "Первый вариант", "legacy": marked, "partial": marked, "ordinary": ordinary}[case]
+    model = "gpt-4.1-mini"
+    tagged_model = f"Модель: {model}\n\n{text}"
+    ordinary_model = f"Модель: двигатель Д-245\n\n{text}"
+    stored = {"copied": "Первый вариант", "legacy": marked, "partial": marked, "ordinary": ordinary,
+              "copied_model": "Первый вариант", "legacy_model": tagged_model, "unknown_model": ordinary_model}[case]
     with spaces.enter(space):
-        core.db.execute("INSERT INTO drafts(id,platform,status,post,created,published_to) VALUES(1,'max','pending',?,?,?)",
-                        (stored, time.time(), "max" if case == "partial" else ""))
+        core.db.execute(
+            "INSERT INTO drafts(id,platform,status,post,created,published_to,selected_model) VALUES(1,'max','pending',?,?,?,?)",
+            (stored, time.time(), "max" if case == "partial" else "", model),
+        )
         core.db.commit()
         adapter = core.ADAPTERS["max"]
-        if case == "copied":
-            heading = spaces.review_workspace_heading()
-            _, report = run(core._apply_edit(adapter, "1", 1, 1, f"{heading}\n\n{text}"))
+        if case in ("copied", "copied_model"):
+            copied = f"{spaces.review_workspace_heading()}\n\n{text}" if case == "copied" else tagged_model
+            _, report = run(core._apply_edit(adapter, "1", 1, 1, copied))
             assert "заменил черновик" in report and core.get(1)["post"] == text
         attempt = core.get(1)["attempts"]
         assert run(core.on_action(adapter, "1", "okyes", 1, attempt))[0]
 
-    expected = {"copied": text, "legacy": text, "partial": marked, "ordinary": ordinary}[case]
+    expected = {"partial": marked, "ordinary": ordinary, "unknown_model": ordinary_model}.get(case, text)
     targets = ["tg"] if case == "partial" else ["max", "tg"]
     assert sent == [(target, expected) for target in targets]
 

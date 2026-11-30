@@ -27,7 +27,7 @@ def _invalidate_revision(adapter: core.Adapter, did: int, revision: int):
 async def _apply_edit(adapter: core.Adapter, user_id, did: int, attempt: int, text: str) -> tuple[bool, str]:
     """Администратор прислал текст: сохраняем новый вариант и доставляем администраторам
     с кнопками. Возвращает (ждать ли текст дальше, сообщение)."""
-    text = spaces.strip_review_workspace_heading(text.strip()).strip()
+    text = text.strip()
     if not text:
         return True, "Пустой текст. Пришлите исправленный пост или нажмите «Отмена»."
     d = core.get(did)
@@ -37,6 +37,9 @@ async def _apply_edit(adapter: core.Adapter, user_id, did: int, attempt: int, te
         return False, "Этот вариант уже изменён или обработан, правка не применена."
     if core._parse_marks(d.get("published_to")):
         return False, core.PARTIAL_EDIT_BLOCKED
+    text = comparison.strip_review_labels(text, d).strip()
+    if not text:
+        return True, "Пустой текст. Пришлите исправленный пост или нажмите «Отмена»."
     footer = json.loads(d["footer"]) if d.get("footer") is not None else post_footer.config()
     try:
         text = post_footer.restore_copied_marker(text, d["post"], footer)
@@ -199,7 +202,7 @@ async def on_action(adapter: core.Adapter, user_id, action: str, did: int, attem
                    if marks.get(t.name) != "done"]
         post = d["post"]
         if not marks and d.get("publish_progress") in (None, "", "{}"):
-            post = spaces.strip_review_workspace_heading(post)
+            post = comparison.strip_review_labels(post, d)
         preview = post[:200] + ("…" if len(post) > 200 else "")
         channels = core.publication_channels(core.publication_targets(d, adapter))
         destination = ", ".join(f"{name}: {channel}" for name, channel in channels.items())

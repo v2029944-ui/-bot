@@ -498,6 +498,11 @@ async def route_message(adapter, message, source_key):
     return False
 
 
+def clear_review_confirmation(uid):
+    if global_admin(uid):
+        dialog_state.PendingMap(root().db, "review_clear").pop(("max", str(uid)), None)
+
+
 def is_review_inbox(payload: str) -> bool:
     return payload == "m:pending:all" or payload.startswith("m:pending:all:")
 
@@ -1065,6 +1070,11 @@ async def apply_lifecycle(saved):
                              (sid,)).fetchone()
         if ACTIVE[sid] or settings_busy(space) or unfinished or failed or notices:
             return "Завершите обработку материалов и разберите черновики на проверке перед архивацией.", None
+        review_cards = space.db.execute("""SELECT 1 FROM max_draft_ui u JOIN drafts d ON d.id=u.did
+                                           WHERE d.status IN ('published','deleted','expired') LIMIT 1""").fetchone()
+        if review_cards:
+            return ("Бот ещё убирает закрытые карточки из чата. Повторите архивацию после очистки.",
+                    [[("← К пространству", f"m:space:{sid}")]])
         try:
             affected = [uid for uid in space.memory["ADAPTERS"]["max"].allowed if for_user(uid) == sid]
             db.executemany("INSERT OR REPLACE INTO workspace_routes(uid,sid) VALUES(?,?)",

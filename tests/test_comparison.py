@@ -121,10 +121,13 @@ def test_real_max_shows_labels_and_selection_buttons(monkeypatch, png, llm):
 
         monkeypatch.setattr(ad, "_upload_image", upload)
         await core.submit(ad, "9", "Анна", "Описание работы", png)
-        cards = [c[3] for c in api.of("POST") if c[3]["text"].startswith("Модель:")]
+        cards = [c[3] for c in api.of("POST") if any("choose_" in b["payload"] for b in buttons(c[3]))]
         assert len(cards) == 4  # четыре варианта только автору
         assert all(any("choose_" in b["payload"] for b in buttons(card)) for card in cards)
-        assert all(any(m in card["text"] for m in MODELS) for card in cards)
+        assert all(not card["text"].startswith("Модель:") for card in cards)
+        assert {b["text"] for card in cards for b in buttons(card) if b["payload"].startswith("d:source:")} == {
+            f"Модель: {model}" for model in MODELS
+        }
         await ad.http.aclose()
     run(scenario())
 
