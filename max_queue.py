@@ -76,10 +76,16 @@ def view(all_spaces=None):
             f"в карантине {counts.get('quarantined', 0)}.")
     rows = []
     condition = " AND space_id=?" if args else ""
-    for row in queue.execute("SELECT event_key,error FROM max_inbox WHERE state='failed'" + condition + " ORDER BY created LIMIT 5", args):
+    for row in queue.execute("SELECT event_key,error,space_id FROM max_inbox WHERE state='failed'" + condition + " ORDER BY created LIMIT 5", args):
         key = row["event_key"]
-        text += f"\n• {key[:8]}: {row['error'][:120]}"
-        rows.append([(f"🔁 Повторить {key[:8]}", f"m:inretry:{key}")])
+        team = ""
+        if spaces.INSTALLED and not limited:
+            sid = row["space_id"]
+            record = spaces.settings_record(sid) if sid else None
+            name = record["name"] if sid and record else spaces.root().name if not sid else f"Команда №{sid}"
+            team = " ".join(name.split())[:40] + " · "
+        text += f"\n• {team}{key[:8]}: {row['error'][:120]}"
+        rows.append([(f"🔁 Повторить {team}{key[:8]}", f"m:inretry:{key}")])
     return text, rows
 
 
