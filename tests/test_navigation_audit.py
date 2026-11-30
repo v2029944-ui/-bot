@@ -1,0 +1,146 @@
+import time
+from unittest.mock import AsyncMock
+
+from conftest import run
+from test_admin_menu_button import Api, buttons
+from test_restart_navigation import callback, connect
+from test_workspace_settings import create
+from test_workspace_settings import runtime as runtime
+
+import core
+import max_
+import spaces
+
+
+def seed(space):
+    space.db.execute(
+        "INSERT INTO drafts(id,status,platform,post,created,attempts) VALUES(1,'pending','max','Первый вариант',?,1)",
+        (time.time(),),
+    )
+    space.db.commit()
+
+
+def message(text, uid=1, *, photo=False):
+    body = {"text": text, "attachments": [{"type": "image", "payload": {}}] if photo else []}
+    return {"update_type": "message_created", "message": {"sender": {"user_id": uid}, "body": body}}
+
+
+def test_switch_to_another_team_explicitly_cancels_edit_without_touching_draft(runtime, monkeypatch):
+    ad, messages = runtime
+    first = spaces.get(create(ad)["id"])
+    second = spaces.get(create(ad, 22, -102)["id"])
+    seed(first)
+    monkeypatch.setattr(max_.Max, "call", AsyncMock(return_value={}))
+    run(ad.handle(callback(1, f"w:{first.id}:d:edit:1:1")))
+    assert "исправленный текст" in messages[-1][1]
+
+    run(ad.handle(callback(1, "w:0:m:pending:all")))
+    with spaces.enter(first):
+        assert core.WAITING_EDIT[("max", "1")] == (1, 1)
+    run(ad.handle(callback(1, f"w:{second.id}:m:people")))
+    assert "Ввод для поста в другой команде отменён" in messages[-1][1]
+    with spaces.enter(first):
+        assert ("max", "1") not in core.WAITING_EDIT
+    run(ad.handle(spaces.stamp(message("Готовый текст после правки"))))
+    assert first.db.execute("SELECT post FROM drafts WHERE id=1").fetchone()[0] == "Первый вариант"
+
+
+def test_current_admin_menu_replaces_team_menus_and_displays_clear_scope(runtime, monkeypatch):
+    ad, _ = runtime
+    first = spaces.get(create(ad)["id"])
+    second = spaces.get(create(ad, 22, -102)["id"])
+    seed(first)
+    api = Api()
+    connect(monkeypatch, api, [ad, first.memory["ADAPTERS"]["max"], second.memory["ADAPTERS"]["max"]])
+
+    def press(payload, mid=None):
+        run(ad.handle(callback(1, payload, mid)))
+        return f"m{api.n}", api.of("POST")[-1][3]
+
+    inbox_mid, inbox = press("w:0:m:pending:all")
+    assert "Пространство: Основное" not in inbox["text"]
+    assert any(first.name in button["text"] for button in buttons(inbox))
+    card_mid, card = press(f"w:0:m:space:{first.id}")
+    assert card["text"].startswith(f"Пространство: {first.name}")
+    first_mid, _ = press(f"w:{first.id}:m:people", card_mid)
+    second_mid, _ = press(f"w:{second.id}:m:people")
+    home_mid, _ = press("w:0:m:admin")
+    deleted = [request[2]["message_id"] for request in api.of("DELETE")]
+    assert deleted == [card_mid, first_mid, second_mid]
+    assert home_mid not in deleted and inbox_mid not in deleted
+
+
+def test_sender_selects_team_before_ambiguous_material_and_can_change_it(runtime, monkeypatch):
+    ad, messages = runtime
+    first = spaces.get(create(ad)["id"])
+    second = spaces.get(create(ad, 22, -102)["id"])
+    monkeypatch.setattr(max_.Max, "call", AsyncMock(return_value={}))
+    for space in (first, second):
+        with spaces.enter(space):
+            core._add_person(core.ADAPTERS["max"], "77", "Сотрудник", "member")
+
+    spaces.select_for_user("77", first.id)  # a route saved by an older menu is not consent to send there
+    run(ad.handle({"update_type": "bot_started", "user": {"user_id": 77}}))
+    assert {name for row in messages[-1][2] for name, _ in row} == {first.name, second.name}
+    event = message("Материал с описанием", 77, photo=True)
+    ambiguous = spaces.stamp(event)
+    assert ambiguous["message"]["_space"] == 0 and ambiguous["message"]["_team_choice_required"]
+    run(ad.handle(ambiguous))
+    assert "отправьте материал заново" in messages[-1][1]
+
+    run(ad.handle(callback(77, f"w:{second.id}:m:team_select")))
+    assert second.name in messages[-1][1]
+    assert spaces.stamp(event)["message"]["_space"] == second.id
+    spaces.select_for_user("77", first.id)
+    assert spaces.stamp(event)["message"]["_space"] == second.id
+    run(ad.handle(spaces.stamp(message("/team", 77))))
+    assert "Куда отправить материал?" in messages[-1][1]
+    run(ad.handle(callback(77, f"w:{first.id}:m:team_select")))
+    assert spaces.stamp(event)["message"]["_space"] == first.id
+
+
+def test_successful_submission_sends_author_receipt_and_admin_review(runtime, monkeypatch, llm, png):
+    ad, _ = runtime
+    space = spaces.get(create(ad)["id"])
+    own = space.memory["ADAPTERS"]["max"]
+    with spaces.enter(space):
+        core._add_person(own, "77", "Сотрудник", "member")
+    api = Api()
+    connect(monkeypatch, api, [ad, own])
+    monkeypatch.setattr(max_.Max, "_download", AsyncMock(return_value=png))
+    monkeypatch.setattr(max_.Max, "_cached_upload", AsyncMock(return_value="mock-upload"))
+    run(ad.handle(spaces.stamp(message("Заменили деталь, проверили работу", 77, photo=True))))
+    outgoing = api.of("POST")
+    author = [msg[3] for msg in outgoing if msg[2].get("user_id") == "77"]
+    assert author[0]["text"] == "Принято, готовлю пост…"
+    assert "Передано на проверку" in author[1]["text"] and space.name in author[1]["text"]
+    assert not buttons(author[1])
+    assert "m1" in {request[2]["message_id"] for request in api.of("DELETE")}
+    assert any(msg[2].get("user_id") == "1" and buttons(msg[3]) for msg in outgoing)
+
+
+def test_global_status_and_material_errors_identify_the_scope(runtime, monkeypatch):
+    ad, messages = runtime
+    first = spaces.get(create(ad)["id"])
+    second = spaces.get(create(ad, 22, -102)["id"])
+    for space in (first, second):
+        seed(space)
+    monkeypatch.setattr(max_.Max, "call", AsyncMock(return_value={}))
+    run(ad.handle(callback(1, f"w:{second.id}:m:status")))
+    assert "Статус команды" in messages[-1][1] and "На согласовании: 1" in messages[-1][1]
+    assert spaces.for_user("1") == second.id
+
+    run(ad.handle(spaces.stamp(message("/status"))))
+    assert "Общий статус бота" in messages[-1][1] and "На согласовании: 2" in messages[-1][1]
+    assert spaces.for_user("1") == second.id
+
+    db = spaces.root().db
+    for space in (first, second):
+        db.execute("INSERT INTO max_inbox(event_key,created,space_id,state,error) VALUES(?,?,?,'failed',?)",
+                   (f"test-{space.id}", time.time(), space.id, "Одна и та же ошибка"))
+    db.commit()
+    run(ad.handle(callback(1, "w:0:m:inbox")))
+    _, text, rows = messages[-1]
+    for space in (first, second):
+        assert space.name in text
+        assert any(space.name in label and payload == f"m:inretry:test-{space.id}" for row in rows for label, payload in row)

@@ -842,27 +842,36 @@ class Max(core.Adapter):
             return await self.send_menu(user_id, text, rows)
         return await self._send({"user_id": user_id}, text)
 
-    async def send_notice_menu(self, user_id, text, rows):
+    async def send_notice_menu(self, user_id, text, rows, *, global_menu=False):
         # Notices created before on_callback still participate in single-menu cleanup.
-        token = _NAV.set({"uid": str(user_id), "sent_menu": False})
+        token = _NAV.set({"uid": str(user_id), "sent_menu": False, "global_menu": global_menu})
         try:
             return await self.send_menu(user_id, text, rows)
         finally:
             _NAV.reset(token)
 
+    async def send_team_choices(self, uid, page=0, *, resend=False):
+        teams = spaces.submission_teams(uid)
+        if not teams:
+            return await self.notify(uid, "Доступ к командам изменился. Обратитесь к администратору.")
+        text = ("Выберите команду и отправьте материал заново." if resend
+                else "Куда отправить материал? Выберите команду, затем пришлите фото или видео с подписью.")
+        return await self.send_notice_menu(uid, text, spaces.submission_choices(teams, page), global_menu=True)
+
     async def send_menu(self, user_id, text, rows, silent=False, preflight=None):
         if preflight is not None:
             preflight()
+        nav = _NAV.get()
         if spaces.INSTALLED:
-            if not spaces.active_id() and (spaces.management_only() or text == "Управление ботом"):
-                titled = text if text == "Управление ботом" else f"Управление ботом\n\n{text}"
+            if (nav and nav.get("global_menu")) or (not spaces.active_id() and
+                    (spaces.management_only() or text.startswith(("Управление ботом", "Пространство:")))):
+                titled = text
             else:
                 name = spaces.CURRENT.get().name if spaces.active_id() else spaces.root().name
                 titled = f"Пространство: {name}\n\n{text}"
             if len(titled.encode("utf-16-le")) // 2 <= 4000:
                 text = titled
         buttons = [[{"type": "callback", "text": t, "payload": p} for t, p in row] for row in rows] if rows else None
-        nav = _NAV.get()
         if nav is None or str(nav["uid"]) != str(user_id):  # рассылка (напоминания и т. п.): обычное сообщение
             return await self._send({"user_id": user_id}, text, None, buttons, silent=silent, preflight=preflight)
         if nav.get("inline_mid") and buttons and preflight is None:
@@ -877,10 +886,23 @@ class Max(core.Adapter):
         menu_key = f"review-inbox:{user_id}" if nav.get("review_inbox") else user_id
         old, new = self._ui(menu_key)["menu"], _mid(resp)
         nav["sent_menu"] = True
+        if not new:
+            return resp
         self._ui_set(menu_key, menu=new)
+        deleted = nav.setdefault("deleted_menus", set())
         if old and old != new:
-            nav["deleted"] = old
+            deleted.add(old)
             await self._delete(old, user_id)
+        if menu_key == user_id and spaces.global_admin(user_id) and not nav.get("keep_team_menu"):
+            current = spaces.CURRENT.get()
+            for space in [None, *spaces.OPEN.values()]:
+                if space is current or (space and spaces.OPEN.get(space.id) is not space):
+                    continue
+                with spaces.handling(space) if space else spaces.enter(None):
+                    stale = self._ui(user_id)["menu"]
+                    if stale and stale != new and stale not in deleted:
+                        deleted.add(stale)
+                        await self._delete(stale, user_id)
         return resp
 
     # --- входящие ---
@@ -1015,6 +1037,8 @@ class Max(core.Adapter):
         if not sender.get("user_id"):
             return
         uid = sender["user_id"]
+        if m.get("_team_choice_required") and spaces.INSTALLED:
+            return await self.send_team_choices(uid, resend=True)
         if m.get("_workspace_selection_required") or (
                 spaces.INSTALLED and not spaces.active_id() and spaces.archived_selection(uid)
                 and max_queue.is_material({"update_type": "message_created", "message": m})):
@@ -1026,6 +1050,9 @@ class Max(core.Adapter):
         atts = body.get("attachments") or []
         videos = [a for a in atts if a.get("type") == "video"]
         images = [a for a in atts if a.get("type") == "image"]
+        if spaces.INSTALLED and not atts and (body.get("text") or "").strip() == "/team":
+            if len(spaces.submission_teams(uid)) > 1:
+                return await self.send_team_choices(uid)
         if spaces.in_management_only() and (images or videos or not core.is_global_admin(self, uid)):
             rows = core.menu_for(self, uid) if core.is_global_admin(self, uid) else None
             return await self.send_menu(uid, self.WORKSPACE_REQUIRED, rows)
@@ -1037,7 +1064,11 @@ class Max(core.Adapter):
         if not images and not videos:
             if body.get("text"):
                 self._clear_confirmation(uid)
-                token = _NAV.set({"uid": str(uid), "sent_menu": False})
+                text = body["text"].strip()
+                command = text.split(maxsplit=1)[0].split("@")[0].lower() if text else ""
+                token = _NAV.set({"uid": str(uid), "sent_menu": False,
+                                  "global_menu": spaces.global_admin(uid) and not spaces.active_id(),
+                                  "keep_team_menu": command == "/status"})
                 try:
                     if await core.on_text(self, uid, body["text"]):
                         return
@@ -1088,7 +1119,21 @@ class Max(core.Adapter):
             else:
                 data = await max_queue.download(self, images[0], core.MAX_PHOTO_BYTES, "image", source_key, 0)
                 await core.submit(self, str(uid), name, body.get("text") or "", data, **source_opts)
-            # Сам черновик уже доставлен выше, поэтому отдельное «Пост готов» только захламляет чат.
+            if not quiet and core.confirm_mode() != "off" and not core.is_admin(self, uid):
+                try:
+                    if spaces.INSTALLED:
+                        sid = spaces.active_id()
+                        teams = spaces.submission_teams(uid)
+                        name = spaces.CURRENT.get().name if sid else spaces.root().name
+                        text = f"✅ Передано на проверку. Команда «{name}»."
+                        if len(teams) > 1:
+                            await self.send_menu(uid, text, [[("Выбрать другую команду", "w:0:m:team_choices:0")]])
+                        else:
+                            await self.notify(uid, text)
+                    else:
+                        await self.notify(uid, "✅ Передано администратору на проверку.")
+                except Exception:
+                    log.warning("не удалось подтвердить отправителю приём материала", exc_info=True)
             if progress_mid:
                 await self._delete(progress_mid, uid)
         except core.RateLimited:
@@ -1155,13 +1200,16 @@ class Max(core.Adapter):
                     raise core.BadImage(f"Файл больше {limit // 1024 // 1024} МБ")
         return bytes(buf)
 
-    async def on_callback(self, cb: dict):
+    async def answer_callback(self, cb):
         uid = cb["user"]["user_id"]
         try:
             await self.call("POST", "/answers", params={"callback_id": cb["callback_id"]},
                             json={"notification": "Работаю…"}, _rate_key=f"user:{uid}")
         except Exception:  # ответ на нажатие не критичен (например, он устарел)
             log.warning("callback answer failed", exc_info=True)
+    async def on_callback(self, cb: dict):
+        uid = cb["user"]["user_id"]
+        await self.answer_callback(cb)
         payload = cb.get("payload")
         if not isinstance(payload, str):
             return  # payload не обязателен в официальной схеме Callback
@@ -1191,7 +1239,15 @@ class Max(core.Adapter):
         elif not review_inbox:
             self._clear_confirmation(uid)  # cancellation or another menu supersedes the prompt
         pressed = ((cb.get("message") or {}).get("body") or {}).get("mid")  # сообщение, под которым нажали
-        ctx = {"uid": str(uid), "sent_menu": False, "review_inbox": review_inbox}
+        from services.menus import COMMON_RULE_ACTIONS, MANAGEMENT_ACTIONS
+
+        act = payload.split(":", 2)[1] if ":" in payload else ""
+        global_menu = spaces.global_admin(uid) and not spaces.active_id() and (
+            review_inbox or act in MANAGEMENT_ACTIONS or act in COMMON_RULE_ACTIONS
+        )
+        ctx: dict[str, Any] = {
+            "uid": str(uid), "sent_menu": False, "review_inbox": review_inbox, "global_menu": global_menu,
+        }
         parts = payload.split(":")
         if pressed and len(parts) == 4 and parts[0] == "d" and parts[1] in ("redo", "change", "length", "back"):
             ctx["inline_mid"] = pressed
@@ -1206,6 +1262,8 @@ class Max(core.Adapter):
         try:
             if payload.startswith("m:"):  # кнопки меню
                 text, rows = await core.on_menu(self, uid, payload)
+                if cb.get("_draft_input_cancelled"):
+                    text += "\n\nВвод для поста в другой команде отменён. Черновик сохранён."
                 await self.send_menu(uid, text, rows)
                 text = None
             else:
@@ -1225,7 +1283,7 @@ class Max(core.Adapter):
         if text:
             await self.notify(uid, text)
         # Прошлый шаг не должен висеть. Пост на согласование (кнопки d:) не трогаем: удаляем только сообщения-меню.
-        if ok and pressed and pressed != ctx.get("deleted"):
+        if ok and pressed and pressed != ctx.get("deleted") and pressed not in ctx.get("deleted_menus", ()):
             tracked = self._ui(uid)["menu"]
             if payload.startswith("m:"):
                 if not review_inbox and payload != "m:admin" and pressed != tracked:

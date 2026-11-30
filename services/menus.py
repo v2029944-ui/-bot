@@ -382,7 +382,11 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
 async def status_view(adapter, uid, *, workspace=False):
     if not core.can_status(adapter, uid):
         return "⛔ Статус показывается администратору.", None
-    text = await core.status_text(adapter, include_global=not workspace and core.is_global_admin(adapter, uid))
+    whole_bot = not workspace and core.is_global_admin(adapter, uid)
+    text = await core.status_text(adapter, include_global=whole_bot)
+    if spaces.INSTALLED:
+        heading = "Общий статус бота" if whole_bot else "Статус команды"
+        text = f"{heading}\n\n{text}"
     return text, [[("🧪 Проверить нейросеть (платно)", "m:check_llm")]]
 
 
@@ -454,7 +458,7 @@ def _render_pending(entries, total, page, action, title):
         d = dict(row)
         scope = f"{' '.join(workspace_name.split())[:80]} (№{sid}) · " if sid is not None else ""
         prefix = f"w:{sid}:" if sid is not None else ""
-        label = f"№{d['id']} · пространство №{sid}" if sid is not None else f"№{d['id']}"
+        label = f"№{d['id']} · {' '.join(workspace_name.split())[:36]}" if sid is not None else f"№{d['id']}"
         date = datetime.fromtimestamp(d["created"], ops._tz()).strftime("%d.%m %H:%M")
         name = (d["author_name"] or "Сотрудник")[:40]
         snippet = " ".join((d["post"] or d["source_text"] or "").split())[:120]

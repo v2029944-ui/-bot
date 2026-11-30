@@ -196,7 +196,9 @@ def test_max_navigation_opens_central_menu_and_keeps_team_actions_role_gated(run
     assert messages[-1] == home
     with spaces.enter(spaces.get(sid)):
         core.WAITING_EDIT[("max", "1")] = (1, 1)
-    assert press(1, "m:admin") == home
+    _, text, rows = press(1, "m:admin")
+    assert text.startswith(home[1]) and "Ввод для поста в другой команде отменён" in text
+    assert rows == home[2]
     with spaces.enter(spaces.get(sid)):
         assert ("max", "1") not in core.WAITING_EDIT
     assert "Люди" in press(1, "m:people")[1]
