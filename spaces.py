@@ -321,11 +321,6 @@ def archived_selection(uid):
                                 JOIN archived_workspaces a ON a.id=r.sid WHERE r.uid=?""", (str(uid),)).fetchone() is not None
 
 
-def workspace_choices(uid):
-    return [[(space.name[:40], f"w:{space.id}:m:menu")] for space in OPEN.values()
-            if str(uid) in space.memory["ADAPTERS"]["max"].allowed][:20]
-
-
 def submission_teams(uid) -> dict[int, str]:
     """A sender can choose between teams where they have participant access."""
     uid = str(uid)
@@ -345,36 +340,31 @@ def submission_teams(uid) -> dict[int, str]:
     return teams
 
 
-def submission_choices(teams, page=0):
-    last = (len(teams) - 1) // 12
-    page = max(0, min(page, last))
-    rows = [[(name[:40], f"w:{sid}:m:team_select")] for sid, name in list(teams.items())[page * 12:page * 12 + 12]]
-    navigation = []
-    if page:
-        navigation.append(("← Назад", f"w:0:m:team_choices:{page - 1}"))
-    if page < last:
-        navigation.append(("Далее →", f"w:0:m:team_choices:{page + 1}"))
-    if navigation:
-        rows.append(navigation)
-    return rows
+def submission_workspace(uid):
+    uid = str(uid)
+    teams = submission_teams(uid)
+    if teams:
+        saved = root().db.execute("SELECT value FROM prefs WHERE platform='max' AND uid=? AND key='submission_team'",
+                                  (uid,)).fetchone()
+        for sid in teams:
+            if saved and str(sid) == saved["value"]:
+                return sid
+    sid = for_user(uid)
+    if not sid and archived_selection(uid):
+        return min(teams) if teams else None
+    return sid
 
 
-def preferred_submission_team(uid, teams):
-    saved = root().db.execute("SELECT value FROM prefs WHERE platform='max' AND uid=? AND key='submission_team'",
-                              (str(uid),)).fetchone()
-    return next((sid for sid in teams if saved and str(sid) == saved["value"]), None)
+def route_submission(message):
+    sid = submission_workspace((message.get("sender") or {}).get("user_id"))
+    message["_space"] = sid if sid is not None else 0
+    if sid is None:
+        message["_workspace_selection_required"] = True
 
 
-def select_submission_team(uid, sid):
-    db = root().db
-    try:
-        db.execute("INSERT OR REPLACE INTO prefs(platform,uid,key,value) VALUES('max',?,'submission_team',?)",
-                   (str(uid), str(sid)))
-        db.execute("INSERT OR REPLACE INTO workspace_routes VALUES(?,?)", (str(uid), sid))
-        db.commit()
-    except Exception:
-        db.rollback()
-        raise
+def resolve_legacy_submission(message):
+    if INSTALLED and message.pop("_team_choice_required", False):
+        route_submission(message)
 
 
 def for_user(uid, continue_input=False):
@@ -450,20 +440,14 @@ def stamp(update):
     body = message.get("body") or {}
     text = (body.get("text") or "").strip()
     uid = str((message.get("sender") or {}).get("user_id"))
+    if any(a.get("type") in ("image", "video") for a in body.get("attachments") or []):
+        message = dict(message)
+        route_submission(message)
+        return {**update, "message": message}
     if text in ("/menu", "/myspace", "/admin") and (global_admin(uid) or root().owner == uid or root().db.execute("SELECT 1 FROM workspaces WHERE owner=?", (uid,)).fetchone()):
         clear_menu_input(uid)
     continuing = bool(text) and not body.get("attachments") and (not text.startswith("/") or text == "/cancel")
-    message = {**message, "_space": for_user((message.get("sender") or {}).get("user_id"), continue_input=continuing)}
-    if any(a.get("type") in ("image", "video") for a in body.get("attachments") or []):
-        teams = submission_teams(uid)
-        if len(teams) > 1:
-            chosen = preferred_submission_team(uid, teams)
-            if chosen is None:
-                message.update(_space=0, _team_choice_required=True)
-            else:
-                message["_space"] = chosen
-        elif not message["_space"] and archived_selection(uid):
-            message["_workspace_selection_required"] = True
+    message = {**message, "_space": for_user(uid, continue_input=continuing)}
     if text in ("/admin", "/menu", "/myspace") and global_admin(uid):
         message["_space"] = 0
         select_for_user(uid, 0)
@@ -509,10 +493,6 @@ async def route_update(adapter, update):
         return await route_message(adapter, message, None)
     if kind == "bot_started":
         uid = update["user"]["user_id"]
-        teams = submission_teams(uid)
-        if len(teams) > 1 and preferred_submission_team(uid, teams) is None:
-            await adapter.send_team_choices(uid)
-            return True
         sid = 0 if global_admin(uid) else for_user(uid)
     elif kind == "message_callback":
         cb = update["callback"]
@@ -524,19 +504,10 @@ async def route_update(adapter, update):
             update = {**update, "callback": {**cb, "payload": payload}}
         uid = str(cb["user"]["user_id"])
         if is_team_choice(payload):
-            await adapter.answer_callback(cb)
-            teams = submission_teams(uid)
-            if payload == "m:team_select" and sid in teams:
-                select_submission_team(uid, sid)
-                await adapter.send_notice_menu(uid, f"Выбрана команда «{teams[sid]}». Пришлите материал с подписью.",
-                                               [[("Выбрать другую команду", "m:team_choices:0")]] if len(teams) > 1 else None,
-                                               global_menu=True)
-            elif len(teams) > 1 and payload.startswith("m:team_choices:"):
-                value = payload.rsplit(":", 1)[-1]
-                page = int(value) if value.isascii() and value.isdecimal() and len(value) < 8 else 0
-                await adapter.send_team_choices(uid, page)
-            else:
-                await adapter.send_notice_menu(uid, "Выбор команды недоступен. Откройте актуальное сообщение бота.", None, global_menu=True)
+            await adapter.reject_participant_callback(
+                {**cb, "message": update.get("message")},
+                "Материалы автоматически передаются администратору. Пришлите фото или видео с подписью.",
+            )
             return True
         admin_home = payload in ("m:admin", "m:menu") and global_admin(uid)
         if admin_home:
@@ -591,7 +562,7 @@ async def route_update(adapter, update):
                 kind == "message_callback" and payload.startswith(("d:", "m:cancel"))):
             local = space.memory["ADAPTERS"]["max"]
             legacy_choice = kind == "message_callback" and payload == "m:menu" and (
-                archived_selection(uid) or any(uid in item.memory["ADAPTERS"]["max"].admins for item in OPEN.values())
+                any(uid in item.memory["ADAPTERS"]["max"].admins for item in OPEN.values())
             )
             if uid in local.admins or legacy_choice:
                 select_for_user(uid, sid)

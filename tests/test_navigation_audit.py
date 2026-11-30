@@ -72,7 +72,7 @@ def test_current_admin_menu_replaces_team_menus_and_displays_clear_scope(runtime
     assert home_mid not in deleted and inbox_mid not in deleted
 
 
-def test_sender_selects_team_before_ambiguous_material_and_can_change_it(runtime, monkeypatch):
+def test_sender_with_multiple_teams_sends_without_a_picker(runtime, monkeypatch):
     ad, messages = runtime
     first = spaces.get(create(ad)["id"])
     second = spaces.get(create(ad, 22, -102)["id"])
@@ -81,32 +81,58 @@ def test_sender_selects_team_before_ambiguous_material_and_can_change_it(runtime
         with spaces.enter(space):
             core._add_person(core.ADAPTERS["max"], "77", "Сотрудник", "member")
 
-    spaces.select_for_user("77", first.id)  # a route saved by an older menu is not consent to send there
     run(ad.handle({"update_type": "bot_started", "user": {"user_id": 77}}))
-    assert {name for row in messages[-1][2] for name, _ in row} == {first.name, second.name}
+    assert messages[-1] == ("77", ad.HELLO, None)
     event = message("Материал с описанием", 77, photo=True)
-    ambiguous = spaces.stamp(event)
-    assert ambiguous["message"]["_space"] == 0 and ambiguous["message"]["_team_choice_required"]
-    run(ad.handle(ambiguous))
-    assert "отправьте материал заново" in messages[-1][1]
+    assert spaces.stamp(event)["message"]["_space"] == first.id
 
-    run(ad.handle(callback(77, f"w:{second.id}:m:team_select")))
-    assert second.name in messages[-1][1]
-    assert spaces.stamp(event)["message"]["_space"] == second.id
+    core.db.execute("INSERT INTO prefs VALUES('max','77','submission_team',?)", (str(second.id),))
+    core.db.commit()
     spaces.select_for_user("77", first.id)
     assert spaces.stamp(event)["message"]["_space"] == second.id
-    run(ad.handle(spaces.stamp(message("/team", 77))))
-    assert "Куда отправить материал?" in messages[-1][1]
     run(ad.handle(callback(77, f"w:{first.id}:m:team_select")))
-    assert spaces.stamp(event)["message"]["_space"] == first.id
+    assert "автоматически передаются администратору" in messages[-1][1] and messages[-1][2] is None
+    assert spaces.stamp(event)["message"]["_space"] == second.id
+    run(ad.handle(spaces.stamp(message("/team", 77))))
+    assert not messages[-1][2]
+
+
+def test_material_waiting_for_old_picker_is_reassigned_before_processing(runtime, monkeypatch):
+    import json
+
+    import max_queue
+
+    ad, _ = runtime
+    space = spaces.get(create(ad)["id"])
+    own = space.memory["ADAPTERS"]["max"]
+    with spaces.enter(space):
+        core._add_person(own, "77", "Сотрудник", "member")
+    event = message("Материал с описанием", 77, photo=True)
+    event["message"].update(_space=0, _team_choice_required=True)
+    db = spaces.root().db
+    db.execute("INSERT INTO max_inbox(event_key,payload,created,space_id) VALUES(?,?,?,0)",
+               ("legacy-picker", json.dumps(event), time.time()))
+    db.commit()
+    received = AsyncMock()
+    monkeypatch.setattr(ad, "on_message", received)
+    worker = max_queue.Worker(ad)
+
+    assert run(worker.process_once())
+    assert db.execute("SELECT space_id FROM max_inbox WHERE event_key='legacy-picker'").fetchone()[0] == space.id
+    assert received.await_count == 0
+    assert run(worker.process_once())
+    assert received.await_args.args[0]["_space"] == space.id
+    assert "_team_choice_required" not in received.await_args.args[0]
 
 
 def test_successful_submission_sends_author_receipt_and_admin_review(runtime, monkeypatch, llm, png):
     ad, _ = runtime
     space = spaces.get(create(ad)["id"])
     own = space.memory["ADAPTERS"]["max"]
-    with spaces.enter(space):
-        core._add_person(own, "77", "Сотрудник", "member")
+    secondary = spaces.get(create(ad, 22, -102)["id"])
+    for team in (space, secondary):
+        with spaces.enter(team):
+            core._add_person(core.ADAPTERS["max"], "77", "Сотрудник", "member")
     api = Api()
     connect(monkeypatch, api, [ad, own])
     monkeypatch.setattr(max_.Max, "_download", AsyncMock(return_value=png))
@@ -194,7 +220,7 @@ def test_old_sender_callback_retires_private_keyboard_without_opening_menu(runti
         assert core.SUBMISSION_HELP in response["text"] and not buttons(response)
     edits = api.of("PUT")
     assert [entry[2]["message_id"] for entry in edits] == ["old"]
-    assert [button["payload"] for button in buttons(edits[0][3])] == ["w:0:m:team_choices:0"]
+    assert not buttons(edits[0][3])
     assert edits[0][3]["attachments"][0]["payload"]["token"] == "test-photo"
     assert spaces.for_user("77") == space.id
     with spaces.enter(space):
