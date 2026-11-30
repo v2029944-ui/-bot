@@ -3,6 +3,7 @@
 from datetime import datetime
 from heapq import merge
 from itertools import islice
+from secrets import token_urlsafe
 
 import command_context
 import comparison
@@ -12,7 +13,7 @@ import editor_rules
 import ops
 import post_footer
 import spaces
-from services import monitoring
+from services import monitoring, review
 
 MANAGEMENT_ACTIONS = {
     "admin", "menu", "status", "check_llm", "inbox", "inretry", "upd", "updgo", "service",
@@ -201,8 +202,7 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
     if parts[:3] == ["m", "pending", "all"]:
         if not spaces.INSTALLED or not core.is_global_admin(adapter, uid):
             return "⛔ Общий список доступен только главному администратору.", None
-        page = int(parts[3]) if len(parts) == 4 and parts[3].isascii() and parts[3].isdecimal() and len(parts[3]) < 8 else 0
-        return _global_pending_view(uid, page)
+        return _global_review_menu(uid, parts)
     common = act in COMMON_RULE_ACTIONS
     if common and (not spaces.INSTALLED or not core.is_global_admin(adapter, uid)):
         return "⛔ Общие правила меняет только главный администратор из панели управления.", None
@@ -437,28 +437,92 @@ def _workspace_pending_entries(db, sid, name, where, args):
         yield sid, name, row
 
 
-def _global_pending_view(uid, page):
+def _review_workspaces():
     root = spaces.root()
-    ready = root.db.execute("SELECT id,name FROM workspaces WHERE state='ready'").fetchall()
+    ready = root.db.execute("SELECT id,name FROM workspaces WHERE state='ready' ORDER BY id").fetchall()
     workspaces = [(row["id"], row["name"], spaces.OPEN[row["id"]]) for row in ready if row["id"] in spaces.OPEN]
     if not spaces.management_only():
         workspaces.append((0, root.name, None))
+    return workspaces
+
+
+_DISCARDABLE = "COALESCE(published_to,'')='' AND COALESCE(NULLIF(publish_progress,''),'{}')='{}'"
+
+
+def _global_review_menu(uid, parts):
+    pending = dialog_state.PendingMap(spaces.root().db, "review_clear")
+    key = ("max", uid)
+    action = parts[3] if len(parts) > 3 else ""
+    if action == "clear" and len(parts) == 4:
+        pending.pop(key, None)
+        snapshot = {}
+        for sid, _, space in _review_workspaces():
+            with spaces.enter(space):
+                where, args = _pending_filter(core.ADAPTERS["max"], uid)
+                drafts = core.db.execute(
+                    "SELECT id,attempts FROM drafts WHERE " + where + " AND " + _DISCARDABLE, args).fetchall()
+                if drafts:
+                    snapshot[str(sid)] = [(draft["id"], draft["attempts"]) for draft in drafts]
+        count = sum(map(len, snapshot.values()))
+        if not count:
+            text, rows = _global_pending_view(uid, 0)
+            return "В очереди нет черновиков, которые можно удалить.\n\n" + text, rows
+        token = token_urlsafe(12)
+        pending[key] = {"token": token, "drafts": snapshot}
+        return (f"Удалить черновики на всех страницах очереди? Всего к удалению: {count}.\n"
+                "Удаление необратимо. Новые черновики и посты с начатой публикацией сохранятся. "
+                "Авторам уведомления не отправляются.",
+                [[("Да, удалить все", f"m:pending:all:clearyes:{token}")],
+                 [("Отмена", "m:pending:all:0")]])
+    if action == "clearyes":
+        saved = pending.get(key)
+        if len(parts) != 5 or not saved or saved["token"] != parts[4]:
+            text, rows = _global_pending_view(uid, 0)
+            return "Подтверждение устарело. Откройте актуальный список и повторите действие.\n\n" + text, rows
+        pending.pop(key, None)
+        snapshot = saved["drafts"]
+        count = sum(map(len, snapshot.values()))
+        removed = 0
+        for sid, _, space in _review_workspaces():
+            with spaces.enter(space):
+                adapter = core.ADAPTERS["max"]
+                for did, attempt in snapshot.get(str(sid), ()):
+                    draft, _ = review.discard_draft(adapter, uid, did, attempt)
+                    removed += int(draft is not None)
+        text, rows = _global_pending_view(uid, 0)
+        result = f"Черновиков удалено: {removed}."
+        if removed < count:
+            result += f" Пропущено: {count - removed}."
+        return result + "\n\n" + text, rows
+    pending.pop(key, None)
+    page = int(action) if len(parts) == 4 and action.isascii() and action.isdecimal() and len(action) < 8 else 0
+    return _global_pending_view(uid, page)
+
+
+def _global_pending_view(uid, page):
+    workspaces = _review_workspaces()
     total = 0
+    discardable = 0
     sources = []
     for sid, name, space in workspaces:
         with spaces.enter(space):
-            db = space.db if space is not None else root.db
+            db = space.db if space is not None else spaces.root().db
             adapter = core.ADAPTERS["max"]
             where, args = _pending_filter(adapter, uid)
-            count = db.execute("SELECT COUNT(*) FROM drafts WHERE " + where, args).fetchone()[0]
+            count, eligible = db.execute(
+                f"SELECT COUNT(*), COALESCE(SUM({_DISCARDABLE}),0) FROM drafts WHERE " + where, args).fetchone()
             if count:
                 total += count
+                discardable += eligible
                 sources.append(_workspace_pending_entries(db, sid, name, where, args))
     page = _pending_page(page, total)
     offset = page * PENDING_PAGE_SIZE
     drafts = merge(*sources, key=lambda entry: (entry[2]["created"], entry[0], entry[2]["id"]))
-    return _render_pending(islice(drafts, offset, offset + PENDING_PAGE_SIZE), total, page,
-                           "m:pending:all", "На проверке во всех пространствах")
+    text, rows = _render_pending(islice(drafts, offset, offset + PENDING_PAGE_SIZE), total, page,
+                                 "m:pending:all", "На проверке во всех пространствах")
+    if discardable:
+        rows.append([("🗑 Удалить все", "m:pending:all:clear")])
+    return text, rows
 
 
 def _render_pending(entries, total, page, action, title):

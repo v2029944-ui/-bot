@@ -269,21 +269,28 @@ async def on_action(adapter: core.Adapter, user_id, action: str, did: int, attem
     return False, "Неизвестное действие."
 
 
-async def reject_post(adapter, user_id, did, attempt, reason):
+def discard_draft(adapter, user_id, did, attempt, reason=""):
     d = core.get(did)
     if d and not core.can_manage_draft(adapter, user_id, d):
-        return False, "⛔ У вас нет прав на этот пост."
+        return None, "⛔ У вас нет прав на этот пост."
     if not d or d["status"] != "pending" or d["attempts"] != attempt:
-        return False, "Этот вариант уже изменён или обработан."
-    if core._parse_marks(d.get("published_to")):
-        return False, "Публикация уже началась. Завершите её или подтвердите результат в каналах; отклонение недоступно."
+        return None, "Этот вариант уже изменён или обработан."
+    if core._parse_marks(d.get("published_to")) or d.get("publish_progress") not in (None, "", "{}"):
+        return None, "Публикация уже началась. Завершите её или подтвердите результат в каналах; отклонение недоступно."
     if not core._claim(did, "pending", "deleted"):
-        return False, core.BUSY
+        return None, core.BUSY
     core._set(did, rejection_reason=reason)
     core.WAITING_REJECT.pop((adapter.name, str(user_id)), None)
     for path in core.draft_files(d):
         core._unlink(path)
     core.clear_source_cache(d)
+    return d, ""
+
+
+async def reject_post(adapter, user_id, did, attempt, reason):
+    d, error = discard_draft(adapter, user_id, did, attempt, reason)
+    if not d:
+        return False, error
     author = core.ADAPTERS.get(d["platform"])
     text = f"❌ Материал «{d['source_text'][:100]}» отклонён." + (f"\nПричина: {reason}" if reason else "")
     # Причина — необходимая обратная связь, даже при тихом режиме сотрудников.
