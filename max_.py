@@ -1239,7 +1239,9 @@ class Max(core.Adapter):
         mid = ((cb.get("message") or {}).get("body") or {}).get("mid")
         if mid and not await self._strip_participant_menu(mid, uid):
             self._queue_ui_cleanup("strip_participant", mid, uid)
-        await self.notify(uid, "⛔ Меню доступно только администратору. " + core.SUBMISSION_HELP)
+        text = ("⛔ Меню доступно только администратору. " + core.SUBMISSION_HELP
+                if core.is_member(self, uid) else "⛔ У вас нет прав.")
+        await self.notify(uid, text)
 
     async def on_callback(self, cb: dict):
         uid = cb["user"]["user_id"]

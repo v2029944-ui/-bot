@@ -65,16 +65,8 @@ def input_rows(adapter, uid, renew=True):
     return [[("↩️ Отмена", f"m:cancel:{nonce}")]]
 
 
-def cancel_input(adapter, uid, payload):
-    if not core.is_admin(adapter, uid):
-        return core.SUBMISSION_HELP, None
-    import json
+def clear_input(adapter, uid):
     key = (adapter.name, str(uid))
-    saved = dialog_state.PendingMap(core.db, "input_cancel").get(key)
-    state = input_snapshot(adapter, uid)
-    if (not saved or payload != "m:cancel:" + saved["nonce"] or not state
-            or saved["snapshot"] != json.dumps(state, sort_keys=True)):
-        return "Эта кнопка отмены устарела. Используйте кнопку под текущим запросом.", input_rows(adapter, uid, renew=False)
     dialog_state.PendingMap(core.db, "input_cancel").pop(key, None)
     for name in ("WAITING", "WAITING_EDIT", "WAITING_REJECT"):
         getattr(core, name).pop(key, None)
@@ -84,6 +76,20 @@ def cancel_input(adapter, uid, payload):
     if spaces.INSTALLED and not spaces.active_id():
         spaces.WAITING_CREATE.discard(str(uid))
         spaces.settings_state().pop(key, None)
+
+
+def cancel_input(adapter, uid, payload):
+    if not core.is_admin(adapter, uid):
+        clear_input(adapter, uid)
+        return core.SUBMISSION_HELP, None
+    import json
+    key = (adapter.name, str(uid))
+    saved = dialog_state.PendingMap(core.db, "input_cancel").get(key)
+    state = input_snapshot(adapter, uid)
+    if (not saved or payload != "m:cancel:" + saved["nonce"] or not state
+            or saved["snapshot"] != json.dumps(state, sort_keys=True)):
+        return "Эта кнопка отмены устарела. Используйте кнопку под текущим запросом.", input_rows(adapter, uid, renew=False)
+    clear_input(adapter, uid)
     for name in ("WAITING_EDIT", "WAITING_REJECT", "WAITING"):
         pending = state.get(name)
         if pending is not None:
@@ -526,6 +532,10 @@ async def on_text(adapter: core.Adapter, user_id, text: str) -> bool:
         await adapter.send_menu(uid, message, rows)
         return True
     if not core.is_admin(adapter, uid):
+        if input_snapshot(adapter, uid) or t in core.LABELS:
+            clear_input(adapter, uid)
+            await adapter.send_menu(uid, core.SUBMISSION_HELP, None)
+            return True
         return False
     key = (adapter.name, uid)
     if core.WAITING_RULE.get(key) == "common":
