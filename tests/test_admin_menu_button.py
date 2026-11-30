@@ -177,7 +177,7 @@ def test_old_button_stripped_keeps_other_keyboard_and_media():
     run(scenario())
 
 
-def test_only_one_menu_and_old_steps_deleted():
+def test_opening_from_notice_keeps_notice_and_edits_submenu_in_place():
     async def scenario():
         api = Api()
         adapter = make(api)
@@ -188,11 +188,13 @@ def test_only_one_menu_and_old_steps_deleted():
         await adapter.on_callback(cb("m:admin", "m1"))         # m2 — меню; m1 не удаляется
         assert not api.of("DELETE")
         assert "m:admin" not in [b["payload"] for b in buttons(api.of("POST")[-1][3])]
-        await adapter.on_callback(cb("m:rules", "m2"))         # m3 вместо m2
+        await adapter.on_callback(cb("m:rules", "m2"))
+        assert len(api.of("POST")) == 2 and not api.of("DELETE")
+        assert "Правила стиля" in api.messages["m2"]["text"]
+        assert api.messages["m1"]["text"] == "Привет"
+        await adapter.on_callback(cb("m:admin", "m1"))
         assert [c[2]["message_id"] for c in api.of("DELETE")] == ["m2"]
-        await adapter.on_callback(cb("m:admin", "m1"))         # второе открытие меню: m4 вместо m3
-        assert [c[2]["message_id"] for c in api.of("DELETE")] == ["m2", "m3"]
-        assert adapter._ui("1")["menu"] == "m4"
+        assert adapter._ui("1")["menu"] == "m3"
         await adapter.http.aclose()
     run(scenario())
 
@@ -219,10 +221,32 @@ def test_submenus_have_admin_button_but_main_admin_page_does_not():
         await adapter.on_callback(cb("m:admin", "x"))      # главная страница меню админа
         assert "m:admin" not in [b["payload"] for b in buttons(api.of("POST")[-1][3])]
         await adapter.on_callback(cb("m:people", "m1"))    # «Люди»: путь назад есть
-        assert buttons(api.of("POST")[-1][3])[-1]["payload"] == "m:admin"
-        await adapter.on_callback(cb("m:admin", "m2"))     # вернулись: снова главная, без кнопки
-        assert "m:admin" not in [b["payload"] for b in buttons(api.of("POST")[-1][3])]
-        assert [c[2]["message_id"] for c in api.of("DELETE")] == ["m1", "m2"]  # лишних меню не осталось
-        assert adapter._ui("1")["menu"] == "m3" and adapter._ui("1")["btn"] is None
+        assert buttons(api.messages["m1"])[-1]["payload"] == "m:admin"
+        await adapter.on_callback(cb("m:admin", "m1"))
+        assert "m:admin" not in [b["payload"] for b in buttons(api.messages["m1"])]
+        assert len(api.of("POST")) == 1 and not api.of("DELETE")
+        assert adapter._ui("1")["menu"] == "m1" and adapter._ui("1")["btn"] is None
         await adapter.http.aclose()
+    run(scenario())
+
+
+
+def test_menu_edit_rejection_falls_back_to_a_new_screen():
+    class ReadOnlyApi(Api):
+        async def handler(self, request):
+            if request.method == "PUT":
+                return httpx.Response(403, json={"success": False})
+            return await super().handler(request)
+
+    async def scenario():
+        api = ReadOnlyApi()
+        adapter = make(api)
+        await adapter.on_callback({"callback_id": "open", "user": {"user_id": 1}, "payload": "m:admin"})
+        await adapter.on_callback({"callback_id": "people", "user": {"user_id": 1}, "payload": "m:people",
+                                   "message": {"body": {"mid": "m1"}}})
+        assert adapter._ui("1")["menu"] == "m2"
+        assert "Люди" in api.messages["m2"]["text"]
+        assert [call[2]["message_id"] for call in api.of("DELETE")] == ["m1"]
+        await adapter.http.aclose()
+
     run(scenario())

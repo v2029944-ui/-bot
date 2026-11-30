@@ -259,13 +259,15 @@ def test_real_max_checkboxes_survive_callbacks_and_save_without_generating_posts
         action = next(b["payload"] for b in buttons(first) if b["text"] == "☑ gemini-2.5-flash-lite")
         await ad.on_callback({"user": {"user_id": 1}, "callback_id": "uncheck", "payload": action,
                               "message": {"body": {"mid": f"m{api.n}"}}})
-        body = api.of("POST")[-1][3]
+        body = api.messages["m1"]
         assert any(b["text"] == "☐ gemini-2.5-flash-lite" for b in buttons(body))
         assert comparison.picker_state()[("max", "1")]["selected"] == PAIR[:1]
         save_action = next(b["payload"] for b in buttons(body) if b["payload"].startswith("m:models_save:"))
         await ad.on_callback({"user": {"user_id": 1}, "callback_id": "save", "payload": save_action,
                               "message": {"body": {"mid": f"m{api.n}"}}})
         assert comparison.config() == {"enabled": True, "models": PAIR[:1]}
-        assert not llm.calls and len([call for call in api.calls if call[0] == "DELETE"]) == 2
+        assert not llm.calls
+        assert len(api.of("POST")) == 1 and not api.of("DELETE")
+        assert [call[2]["message_id"] for call in api.of("PUT")] == ["m1", "m1"]
         await ad.http.aclose()
     run(scenario())

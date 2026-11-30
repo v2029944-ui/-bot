@@ -879,23 +879,93 @@ class Max(core.Adapter):
         finally:
             _NAV.reset(token)
 
+    def _menu_location(self, uid, mid):
+        current = spaces.CURRENT.get()
+        scopes = [current]
+        if spaces.global_admin(uid):
+            scopes.extend(space for space in [None, *spaces.OPEN.values()] if space is not current)
+        for space in scopes:
+            with spaces.enter(space):
+                keys = (str(uid),) if space else (str(uid), f"review-inbox:{uid}")
+                for key in keys:
+                    if self._ui(key)["menu"] == mid:
+                        return space, key
+        return None
+
+    def _release_menu_location(self, uid, mid, location):
+        if location is None:
+            return
+        space, key = location
+        if space and spaces.OPEN.get(space.id) is not space:
+            return
+        with spaces.enter(space):
+            if self._ui(key)["menu"] == mid:
+                self._ui_set(key, menu=None)
+            if (self._ui(uid)["btn"] or {}).get("mid") == mid:
+                self._ui_set(uid, btn=None)
+            self._cancel_menu_cleanup(mid)
+
+    @staticmethod
+    def _cancel_menu_cleanup(mid):
+        core.db.execute("DELETE FROM max_ui_cleanup WHERE mid=? AND op IN ('delete','strip_admin')", (mid,))
+        core.db.commit()
+
+    def _menu_edit_body(self, uid, text, buttons, with_admin):
+        rows = list(buttons)
+        if with_admin and not any(spaces.payload(button) == "m:admin" for row in rows for button in row):
+            payload = "w:0:m:admin" if spaces.global_admin(uid) else "m:admin"
+            rows.append([{"type": "callback", "text": "⚙️ Меню админа", "payload": payload}])
+        keyboard = spaces.namespace(rows, getattr(self, "workspace_id", None))
+        body = {"text": text, "attachments": [{"type": "inline_keyboard", "payload": {"buttons": keyboard}}]}
+        if isinstance(text, post_footer.LinkedPost):
+            body["format"] = "html"
+        return body
+
+    async def _edit_menu_message(self, mid, body, preflight):
+        lock = self._send_locks.setdefault("message:" + str(mid), asyncio.Lock())
+        async with lock:
+            return await self.call("PUT", "/messages", params={"message_id": mid}, json=body, _preflight=preflight)
+
+    async def _edit_navigation_menu(self, uid, mid, text, buttons, with_admin, preflight):
+        lock = self._send_locks.setdefault(str(uid), asyncio.Lock())
+        async with lock:
+            location = self._menu_location(uid, mid)
+            if location is None:
+                return None
+            body = self._menu_edit_body(uid, text, buttons, with_admin)
+            try:
+                result = await self._edit_menu_message(mid, body, preflight)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code in (400, 403, 404, 405):
+                    return None  # MAX rejected the edit. The existing send path can deliver the screen.
+                raise
+            if isinstance(result, dict) and result.get("success") is False:
+                return None
+
+            previous = self._ui(uid)["btn"]
+            self._release_menu_location(uid, mid, location)
+            self._cancel_menu_cleanup(mid)
+            if with_admin:
+                self._ui_set(uid, btn={"mid": mid})
+                if previous and previous.get("mid") and previous["mid"] != mid:
+                    await self._strip_admin_button(previous)
+            return {"message": {"body": {"mid": mid}}}
+
     async def _show_review_menu(self, uid, text, buttons, nav, silent, preflight):
         menu_key = f"review-inbox:{uid}"
         source = nav.get("review_source_menu")
-        keyboard = [*buttons, [{"type": "callback", "text": "⚙️ Меню админа", "payload": "w:0:m:admin"}]]
-        body = {"text": text, "attachments": [{"type": "inline_keyboard",
-                "payload": {"buttons": spaces.namespace(keyboard, getattr(self, "workspace_id", None))}}]}
+        body = self._menu_edit_body(uid, text, buttons, with_admin=True)
         lock = self._send_locks.setdefault(str(uid), asyncio.Lock())
         async with lock:
             current = self._ui(menu_key)["menu"]
-            candidates = dict.fromkeys(mid for mid in (current, source) if mid)
+            location = self._menu_location(uid, source) if source else None
+            from_menu = location is not None and location[1] == str(uid)
+            order = (source, current) if from_menu else (current, source)
+            candidates = dict.fromkeys(mid for mid in order if mid)
             deleted = nav.setdefault("deleted_menus", set())
             for mid in candidates:
-                message_lock = self._send_locks.setdefault("message:" + str(mid), asyncio.Lock())
                 try:
-                    async with message_lock:
-                        result = await self.call("PUT", "/messages", params={"message_id": mid},
-                                                 json=body, _preflight=preflight)
+                    result = await self._edit_menu_message(mid, body, preflight)
                 except httpx.HTTPStatusError as exc:
                     if exc.response.status_code != 404:
                         raise
@@ -908,20 +978,23 @@ class Max(core.Adapter):
                     raise RuntimeError("MAX не подтвердил обновление списка")
 
                 previous = self._ui(uid)
+                if from_menu and source == mid:
+                    self._release_menu_location(uid, mid, location)
                 self._ui_set(menu_key, menu=mid)
                 self._ui_set(uid, menu=None if previous["menu"] == mid else ..., btn={"mid": mid})
-                core.db.execute("DELETE FROM max_ui_cleanup WHERE mid=? AND op IN ('delete','strip_admin')", (mid,))
-                core.db.commit()
+                self._cancel_menu_cleanup(mid)
                 old_button = previous["btn"]
                 if old_button and old_button.get("mid") and old_button["mid"] not in candidates:
                     await self._strip_admin_button(old_button)
                 nav["sent_menu"] = True
-                if source and source != mid and source not in deleted:
-                    deleted.add(source)
-                    if not await self._delete(source, uid):
+                for stale in candidates:
+                    if stale == mid or stale in deleted:
+                        continue
+                    deleted.add(stale)
+                    if not await self._delete(stale, uid):
                         try:
-                            await self.call("PUT", "/messages", params={"message_id": source},
-                                            json={"text": "Список открыт в другом сообщении.", "attachments": []})
+                            await self._edit_menu_message(stale, {"text": "Список открыт в другом сообщении.",
+                                                                  "attachments": []}, None)
                         except Exception:
                             log.warning("MAX не позволил убрать старый экран очереди", exc_info=True)
                 return {"message": {"body": {"mid": mid}}}
@@ -957,7 +1030,15 @@ class Max(core.Adapter):
         if nav.get("review_inbox") and buttons:
             return await self._show_review_menu(user_id, text, buttons, nav, silent, preflight)
         main = bool(rows) and rows == core.menu_for(self, user_id)
-        resp = await self._send({"user_id": user_id}, text, None, buttons, silent=silent, admin_menu=not main, preflight=preflight)
+        resp = None
+        source = nav.get("menu_source")
+        if source and buttons and not any(
+            spaces.payload(button).startswith("d:") and spaces.payload(button).split(":")[1] in self.CONFIRM_ACTIONS
+            for row in buttons for button in row
+        ):
+            resp = await self._edit_navigation_menu(user_id, source, text, buttons, not main, preflight)
+        if resp is None:
+            resp = await self._send({"user_id": user_id}, text, None, buttons, silent=silent, admin_menu=not main, preflight=preflight)
         old, new = self._ui(user_id)["menu"], _mid(resp)
         nav["sent_menu"] = True
         if not new:
@@ -1068,7 +1149,7 @@ class Max(core.Adapter):
                 uid = u["user"]["user_id"]
                 if spaces.in_management_only():
                     if core.is_global_admin(self, uid):
-                        await self.send_menu(uid, "Управление ботом", core.menu_for(self, uid))
+                        await self.send_notice_menu(uid, "Управление ботом", core.menu_for(self, uid))
                     else:
                         await self.notify(uid, self.WORKSPACE_REQUIRED)
                     return
@@ -1077,7 +1158,7 @@ class Max(core.Adapter):
                     return
                 if core.is_admin(self, uid):
                     title = "Управление ботом" if spaces.INSTALLED and core.is_global_admin(self, uid) else "Меню администратора"
-                    await self.send_menu(uid, title, core.menu_for(self, uid))
+                    await self.send_notice_menu(uid, title, core.menu_for(self, uid))
                 elif not core.quiet(self, uid):
                     await self.notify(uid, self.HELLO)
             elif kind == "message_created":
@@ -1325,6 +1406,8 @@ class Max(core.Adapter):
             # Page callbacks belong to menu screens. The bare shortcut is also sent under draft cards.
             if payload.startswith("m:pending:all:") or pressed == self._ui(uid)["menu"]:
                 ctx["review_source_menu"] = pressed
+        elif pressed and payload.startswith("m:"):
+            ctx["menu_source"] = pressed
         parts = payload.split(":")
         if pressed and len(parts) == 4 and parts[0] == "d" and parts[1] in ("redo", "change", "length", "back"):
             ctx["inline_mid"] = pressed
