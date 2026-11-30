@@ -385,8 +385,7 @@ class Max(core.Adapter):
                         admin_rows += [[b for b in row if spaces.payload(b) == "m:admin"] for row in payload["buttons"]]
                         continue
                     if participant_uid is not None:
-                        rows = [[b for b in row if b.get("type") != "callback" or spaces.is_team_choice(spaces.payload(b))]
-                                for row in payload["buttons"]]
+                        rows = [[b for b in row if b.get("type") != "callback"] for row in payload["buttons"]]
                         removed = removed or rows != payload["buttons"]
                     else:
                         rows = [[b for b in row if (not spaces.payload(b).startswith("d:") if draft_buttons
@@ -877,14 +876,6 @@ class Max(core.Adapter):
         finally:
             _NAV.reset(token)
 
-    async def send_team_choices(self, uid, page=0, *, resend=False):
-        teams = spaces.submission_teams(uid)
-        if not teams:
-            return await self.notify(uid, "Доступ к командам изменился. Обратитесь к администратору.")
-        text = ("Выберите команду и отправьте материал заново." if resend
-                else "Куда отправить материал? Выберите команду, затем пришлите фото или видео с подписью.")
-        return await self.send_notice_menu(uid, text, spaces.submission_choices(teams, page), global_menu=True)
-
     async def send_menu(self, user_id, text, rows, silent=False, preflight=None):
         if preflight is not None:
             preflight()
@@ -1064,22 +1055,12 @@ class Max(core.Adapter):
         if not sender.get("user_id"):
             return
         uid = sender["user_id"]
-        if m.get("_team_choice_required") and spaces.INSTALLED:
-            return await self.send_team_choices(uid, resend=True)
-        if m.get("_workspace_selection_required") or (
-                spaces.INSTALLED and not spaces.active_id() and spaces.archived_selection(uid)
-                and max_queue.is_material({"update_type": "message_created", "message": m})):
-            return await self.send_menu(
-                uid, "Прежнее пространство в архиве. Выберите рабочее пространство и отправьте материал заново.",
-                spaces.workspace_choices(uid),
-            )
+        if m.get("_workspace_selection_required"):
+            return await self.notify(uid, "Прежнее пространство в архиве. Попросите администратора назначить рабочую команду.")
         body = m.get("body") or {}
         atts = body.get("attachments") or []
         videos = [a for a in atts if a.get("type") == "video"]
         images = [a for a in atts if a.get("type") == "image"]
-        if spaces.INSTALLED and not atts and (body.get("text") or "").strip() == "/team":
-            if len(spaces.submission_teams(uid)) > 1:
-                return await self.send_team_choices(uid)
         if spaces.in_management_only() and (images or videos or not core.is_global_admin(self, uid)):
             rows = core.menu_for(self, uid) if core.is_global_admin(self, uid) else None
             return await self.send_menu(uid, self.WORKSPACE_REQUIRED, rows)
@@ -1150,13 +1131,8 @@ class Max(core.Adapter):
                 try:
                     if spaces.INSTALLED:
                         sid = spaces.active_id()
-                        teams = spaces.submission_teams(uid)
                         name = spaces.CURRENT.get().name if sid else spaces.root().name
-                        text = f"✅ Передано на проверку. Команда «{name}»."
-                        if len(teams) > 1:
-                            await self.send_menu(uid, text, [[("Выбрать другую команду", "w:0:m:team_choices:0")]])
-                        else:
-                            await self.notify(uid, text)
+                        await self.notify(uid, f"✅ Передано на проверку. Команда «{name}».")
                     else:
                         await self.notify(uid, "✅ Передано администратору на проверку.")
                 except Exception:
@@ -1234,14 +1210,15 @@ class Max(core.Adapter):
                             json={"notification": "Работаю…"}, _rate_key=f"user:{uid}")
         except Exception:  # ответ на нажатие не критичен (например, он устарел)
             log.warning("callback answer failed", exc_info=True)
-    async def reject_participant_callback(self, cb):
+    async def reject_participant_callback(self, cb, text=None):
         uid = cb["user"]["user_id"]
         await self.answer_callback(cb)
         mid = ((cb.get("message") or {}).get("body") or {}).get("mid")
         if mid and not await self._strip_participant_menu(mid, uid):
             self._queue_ui_cleanup("strip_participant", mid, uid)
-        text = ("⛔ Меню доступно только администратору. " + core.SUBMISSION_HELP
-                if core.is_member(self, uid) else "⛔ У вас нет прав.")
+        if text is None:
+            text = ("⛔ Меню доступно только администратору. " + core.SUBMISSION_HELP
+                    if core.is_member(self, uid) else "⛔ У вас нет прав.")
         await self.notify(uid, text)
 
     async def on_callback(self, cb: dict):

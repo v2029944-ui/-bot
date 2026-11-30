@@ -468,12 +468,9 @@ def test_global_admin_can_open_archive_and_restore_workspace(runtime, monkeypatc
         assert spaces.for_user("11") == 0
         material = {"update_type": "message_created", "message": {"sender": {"user_id": 33},
                     "body": {"attachments": [{"type": "image"}]}}}
-        await ad.handle(spaces.stamp(material))
-        message, choices = messages[-1][1:]
-        assert "в архиве" in message
-        assert choices == [[(other.name, f"w:{other.id}:m:menu")]]
-        await press(33, choices[0][0][1])
-        assert spaces.stamp(material)["message"]["_space"] == other.id
+        routed = spaces.stamp(material)
+        assert routed["message"]["_space"] == other.id
+        assert "_workspace_selection_required" not in routed["message"]
 
         await spaces.close()
         _, rows = await press(1, "w:0:m:spaces_archive")

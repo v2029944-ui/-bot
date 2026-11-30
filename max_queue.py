@@ -49,8 +49,9 @@ def is_material(update):
 
 
 def enqueue(update):
-    payload = json.dumps(update, ensure_ascii=False, sort_keys=True)
-    message = update["message"]
+    message = dict(update["message"])
+    spaces.resolve_legacy_submission(message)
+    payload = json.dumps({**update, "message": message}, ensure_ascii=False, sort_keys=True)
     mid = (message.get("body") or {}).get("mid")
     identity = f"{(message.get('sender') or {}).get('user_id')}:{mid}" if mid else payload
     key = hashlib.sha256(identity.encode()).hexdigest()
@@ -201,6 +202,13 @@ class Worker:
                 except Exception:
                     db.rollback()
                     raise
+                return True
+            if spaces.INSTALLED and message.get("_team_choice_required"):
+                spaces.resolve_legacy_submission(message)
+                core.db.execute("""UPDATE max_inbox SET state='pending',attempts=?,space_id=?,payload=?
+                                   WHERE event_key=? AND state='processing'""",
+                                (row["attempts"], message["_space"], json.dumps(payload, ensure_ascii=False), key))
+                core.db.commit()
                 return True
             if spaces.INSTALLED:
                 message = {"_space": row["space_id"], **message}
