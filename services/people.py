@@ -7,7 +7,7 @@ import dialog_state
 import ops
 import spaces
 
-REVIEW_ALL_BUTTON = "На проверке"
+REVIEW_ALL_BUTTON = "📋 На проверке"
 
 
 def is_admin(adapter: core.Adapter, uid) -> bool:

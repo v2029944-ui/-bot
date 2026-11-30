@@ -318,7 +318,9 @@ class Max(core.Adapter):
     async def _delete(self, mid, uid=None, queue_on_fail=True, *, review_cleanup=False):
         """Удаляет своё сообщение. 404 означает, что желаемое состояние уже достигнуто."""
         try:
-            await self.call("DELETE", "/messages", params={"message_id": mid})
+            result = await self.call("DELETE", "/messages", params={"message_id": mid})
+            if isinstance(result, dict) and result.get("success") is False:
+                raise RuntimeError("MAX не подтвердил удаление сообщения")
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code != 404:
                 if review_cleanup and exc.response.status_code in (403, 405):
@@ -877,6 +879,58 @@ class Max(core.Adapter):
         finally:
             _NAV.reset(token)
 
+    async def _show_review_menu(self, uid, text, buttons, nav, silent, preflight):
+        menu_key = f"review-inbox:{uid}"
+        source = nav.get("review_source_menu")
+        keyboard = [*buttons, [{"type": "callback", "text": "⚙️ Меню админа", "payload": "w:0:m:admin"}]]
+        body = {"text": text, "attachments": [{"type": "inline_keyboard",
+                "payload": {"buttons": spaces.namespace(keyboard, getattr(self, "workspace_id", None))}}]}
+        lock = self._send_locks.setdefault(str(uid), asyncio.Lock())
+        async with lock:
+            current = self._ui(menu_key)["menu"]
+            candidates = dict.fromkeys(mid for mid in (current, source) if mid)
+            deleted = nav.setdefault("deleted_menus", set())
+            for mid in candidates:
+                message_lock = self._send_locks.setdefault("message:" + str(mid), asyncio.Lock())
+                try:
+                    async with message_lock:
+                        result = await self.call("PUT", "/messages", params={"message_id": mid},
+                                                 json=body, _preflight=preflight)
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code != 404:
+                        raise
+                    self._forget_deleted_ui(mid, uid)
+                    if mid == current:
+                        self._ui_set(menu_key, menu=None)
+                    deleted.add(mid)
+                    continue
+                if isinstance(result, dict) and result.get("success") is False:
+                    raise RuntimeError("MAX не подтвердил обновление списка")
+
+                previous = self._ui(uid)
+                self._ui_set(menu_key, menu=mid)
+                self._ui_set(uid, menu=None if previous["menu"] == mid else ..., btn={"mid": mid})
+                core.db.execute("DELETE FROM max_ui_cleanup WHERE mid=? AND op IN ('delete','strip_admin')", (mid,))
+                core.db.commit()
+                old_button = previous["btn"]
+                if old_button and old_button.get("mid") and old_button["mid"] not in candidates:
+                    await self._strip_admin_button(old_button)
+                nav["sent_menu"] = True
+                if source and source != mid and source not in deleted:
+                    deleted.add(source)
+                    if not await self._delete(source, uid):
+                        try:
+                            await self.call("PUT", "/messages", params={"message_id": source},
+                                            json={"text": "Список открыт в другом сообщении.", "attachments": []})
+                        except Exception:
+                            log.warning("MAX не позволил убрать старый экран очереди", exc_info=True)
+                return {"message": {"body": {"mid": mid}}}
+            response = await self._send_inner({"user_id": uid}, text, buttons=buttons, silent=silent, preflight=preflight)
+            if mid := _mid(response):
+                self._ui_set(menu_key, menu=mid)
+                nav["sent_menu"] = True
+            return response
+
     async def send_menu(self, user_id, text, rows, silent=False, preflight=None):
         if preflight is not None:
             preflight()
@@ -900,23 +954,20 @@ class Max(core.Adapter):
             # Если сервис не разрешил правку, оставляем доступное отдельное меню.
         # Шаг меню: прошлое меню этого человека удаляется — остаётся одно. Кнопка «Меню админа» есть на всех
         # экранах, кроме самой главной страницы меню админа (там она не нужна, а на остальных — путь назад).
+        if nav.get("review_inbox") and buttons:
+            return await self._show_review_menu(user_id, text, buttons, nav, silent, preflight)
         main = bool(rows) and rows == core.menu_for(self, user_id)
         resp = await self._send({"user_id": user_id}, text, None, buttons, silent=silent, admin_menu=not main, preflight=preflight)
-        menu_key = f"review-inbox:{user_id}" if nav.get("review_inbox") else user_id
-        old, new = self._ui(menu_key)["menu"], _mid(resp)
+        old, new = self._ui(user_id)["menu"], _mid(resp)
         nav["sent_menu"] = True
         if not new:
             return resp
-        self._ui_set(menu_key, menu=new)
+        self._ui_set(user_id, menu=new)
         deleted = nav.setdefault("deleted_menus", set())
         if old and old != new:
             deleted.add(old)
             await self._delete(old, user_id)
-        source_menu = nav.get("review_source_menu")
-        if source_menu and source_menu != new and source_menu not in deleted:
-            deleted.add(source_menu)
-            await self._delete(source_menu, user_id)
-        if menu_key == user_id and spaces.global_admin(user_id) and not nav.get("keep_team_menu"):
+        if spaces.global_admin(user_id) and not nav.get("keep_team_menu"):
             current = spaces.CURRENT.get()
             for space in [None, *spaces.OPEN.values()]:
                 if space is current or (space and spaces.OPEN.get(space.id) is not space):
