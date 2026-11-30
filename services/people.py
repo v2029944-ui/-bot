@@ -63,9 +63,16 @@ def _base(adapter: core.Adapter) -> tuple[list[str], list[str]]:
     return adapter.base_approvers, adapter.base_employees
 
 
+def _global_roles_only(adapter):
+    return adapter.name == "max" and spaces.only_global_admins()
+
+
 def _normalized_person(adapter, row):
-    return {**dict(row), "role": "adm" if row["uid"] in core._base_admins(adapter) else
-            "member" if row["role"] in ("emp", "apr") else row["role"]}
+    if _global_roles_only(adapter):
+        role = "adm" if spaces.global_admin(row["uid"]) else "member"
+    else:
+        role = "adm" if row["uid"] in core._base_admins(adapter) else "member" if row["role"] in ("emp", "apr") else row["role"]
+    return {**dict(row), "role": role}
 
 
 def _db_people(adapter: core.Adapter) -> list[dict]:
@@ -88,8 +95,12 @@ def refresh_people(adapter: core.Adapter):
         return
     base_apr, base_emp = core._base(adapter)
     people = core._db_people(adapter)
-    adm = list(dict.fromkeys([*core._base_admins(adapter), *(p["uid"] for p in people if p["role"] == "adm")]))
-    members = set(map(str, [*base_apr, *base_emp])) | {p["uid"] for p in people if p["role"] == "member"} | set(adm)
+    base_admins = core._base_admins(adapter)
+    if _global_roles_only(adapter):
+        adm = spaces.global_admin_ids()[:]
+    else:
+        adm = list(dict.fromkeys([*base_admins, *(p["uid"] for p in people if p["role"] == "adm")]))
+    members = set(map(str, [*base_apr, *base_emp, *base_admins, *adm])) | {p["uid"] for p in people if p["role"] == "member"}
     adapter.admins = adm
     adapter.approvers = adm[:]  # legacy field; never use it as draft authorization
     adapter.allowed = members if (base_emp or members or core.requests_enabled(adapter)) else None
@@ -191,7 +202,7 @@ def workspace_menu(adapter, uid):
 def people_view(adapter: core.Adapter, page: int = 0) -> tuple[str, list]:
     total = core.db.execute("SELECT COUNT(*) FROM people WHERE platform=?", (adapter.name,)).fetchone()[0]
     page = max(0, min(page, max(0, (total - 1) // 12)))
-    people = [dict(r) for r in core.db.execute("SELECT * FROM people WHERE platform=? ORDER BY created,uid LIMIT 12 OFFSET ?", (adapter.name, page * 12))]
+    people = [_normalized_person(adapter, r) for r in core.db.execute("SELECT * FROM people WHERE platform=? ORDER BY created,uid LIMIT 12 OFFSET ?", (adapter.name, page * 12))]
     base_apr, base_emp = core._base(adapter)
     base_adm = core._base_admins(adapter)
     lines = [f"👥 Люди · страница {page + 1} из {max(1, (total + 11) // 12)}", "👑 Администраторы / 👤 Участники"]
@@ -202,12 +213,14 @@ def people_view(adapter: core.Adapter, page: int = 0) -> tuple[str, list]:
                                                (adapter.name, *initial))} if initial else set()
         for uid in initial:
             if uid not in stored:
-                icon = "👑" if uid in base_adm else "👤"
+                icon = "👑" if core.is_admin(adapter, uid) else "👤"
                 lines.append(f"{icon} Без имени (id {uid}) — из настроек")
     for p in people:
-        role = "adm" if p["uid"] in base_adm else "member" if p["role"] in ("emp", "apr") else p["role"]
-        lines.append(f"{core.ROLE_ICON.get(role, '👤')} {(p['name'] or 'Без имени')[:60]} (id {p['uid']})")
-    suffix = "\n\nНажмите ⚙, чтобы сменить роль или убрать человека. Защищённый владелец меняется в настройках пространства, главные администраторы — в .env."
+        lines.append(f"{core.ROLE_ICON.get(p['role'], '👤')} {(p['name'] or 'Без имени')[:60]} (id {p['uid']})")
+    if _global_roles_only(adapter):
+        suffix = "\n\nАдминистраторы задаются в MAX_ADMINS. В этом разделе можно добавлять и убирать участников."
+    else:
+        suffix = "\n\nНажмите ⚙, чтобы сменить роль или убрать человека. Защищённый владелец меняется в настройках пространства, главные администраторы — в .env."
     # Reserve the footer and budget UTF-16 consistently with the rest of the UI.
     body = "\n".join(lines).encode("utf-16-le")[:6000].decode("utf-16-le", errors="ignore")
     btns = [(f"⚙ {(p['name'] or p['uid'])[:18]}", f"m:pset:{p['uid']}") for p in people]
@@ -256,8 +269,11 @@ async def people_menu(adapter: core.Adapter, act: str, parts: list[str], uid: st
     actor = uid
     def arg(i):
         return parts[i] if len(parts) > i else ""
-    if (spaces.INSTALLED and not spaces.active_id() and spaces.configured_root(spaces.root().db)
-            and act in ("pset", "prole", "proleok", "pdel", "pdelok")):
+    global_only = _global_roles_only(adapter)
+    if global_only and act in ("acc", "prole", "proleok") and arg(2) == "adm":
+        return "Администраторы задаются в MAX_ADMINS.", None
+    protected = global_only or (spaces.INSTALLED and not spaces.active_id() and spaces.configured_root(spaces.root().db))
+    if protected and act in ("pset", "prole", "proleok", "pdel", "pdelok"):
         target = arg(3) if act in ("prole", "proleok") else arg(2)
         if target in core._base_admins(adapter):
             return "Это защищённый владелец или главный администратор. Владелец меняется в настройках пространства, MAX_ADMINS — в .env.", [[("← Люди", "m:people")]]
@@ -298,10 +314,13 @@ async def people_menu(adapter: core.Adapter, act: str, parts: list[str], uid: st
         if not p:
             return core.people_view(adapter)
         who = p["name"] or p["uid"]
-        rows = [[((("✓ " if p["role"] == r else "") + f"{core.ROLE_ICON[r]} {core.ROLE_NAME[r].capitalize()}"),
-                  f"m:prole:{r}:{p['uid']}") for r in ("member", "adm")],
-                [("🗑 Убрать", f"m:pdel:{p['uid']}"), ("← Назад", "m:people")]]
-        return f"{who} (id {p['uid']}) — сейчас: {core.ROLE_NAME[p['role']]}.\nВыберите новую роль:", rows
+        rows = [[("🗑 Убрать", f"m:pdel:{p['uid']}"), ("← Назад", "m:people")]]
+        title = f"{who} (id {p['uid']}) — сейчас: {core.ROLE_NAME[p['role']]}."
+        if not global_only:
+            rows.insert(0, [((("✓ " if p["role"] == r else "") + f"{core.ROLE_ICON[r]} {core.ROLE_NAME[r].capitalize()}"),
+                             f"m:prole:{r}:{p['uid']}") for r in ("member", "adm")])
+            title += "\nВыберите новую роль:"
+        return title, rows
     if act in ("prole", "proleok"):
         role, uid = arg(2), arg(3)
         role = "member" if role in ("emp", "apr") else role

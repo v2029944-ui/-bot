@@ -170,6 +170,10 @@ def global_admin(uid):
     return str(uid) in global_admin_ids()
 
 
+def only_global_admins():
+    return INSTALLED and getattr(root().adapters["max"], "global_admin_only", False)
+
+
 def management_only(db=None):
     if db is None:
         if not INSTALLED:
@@ -1189,7 +1193,9 @@ async def create_input(adapter, uid, text):
     await adapter.send_menu(uid, "Пространство создано. Бот должен иметь право публикации в каждой указанной группе.\n" + view()[0], view()[1])
     try:
         with enter(space):
-            await space.memory["ADAPTERS"]["max"].send_menu(parts[1], f"Для вас создано пространство «{parts[0]}». Отправьте фото с подписью. Пространство выбирается автоматически.", [[("Открыть меню", "m:menu")]])
+            owner_adapter = space.memory["ADAPTERS"]["max"]
+            rows = [[("Открыть меню", "m:menu")]] if core.is_admin(owner_adapter, parts[1]) else None
+            await owner_adapter.send_menu(parts[1], f"Для вас создано пространство «{parts[0]}». Отправьте фото с подписью. Пространство выбирается автоматически.", rows)
     except Exception:
         await adapter.notify(uid, "Пространство создано, но приветствие не доставлено. Владелец должен открыть чат с ботом в MAX.")
     return True

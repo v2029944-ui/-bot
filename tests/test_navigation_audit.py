@@ -200,3 +200,34 @@ def test_old_sender_callback_retires_private_keyboard_without_opening_menu(runti
     with spaces.enter(space):
         assert run(core.on_menu(own, "77", old_cancel)) == (core.SUBMISSION_HELP, None)
         assert not run(core.on_text(own, "77", "Подпись к материалу"))
+
+
+
+def test_configured_global_admins_override_owner_and_legacy_admin_roles(runtime, monkeypatch):
+    ad, messages = runtime
+    ad.global_admin_only = True
+    space = spaces.get(create(ad)["id"])
+    own = space.memory["ADAPTERS"]["max"]
+    welcome = next(message for message in messages if message[0] == "11")
+    assert welcome[2] is None
+    monkeypatch.setattr(max_.Max, "call", AsyncMock(return_value={}))
+    with spaces.enter(space):
+        core._add_person(own, "77", "Прежний администратор", "adm")
+        assert core.db.execute("SELECT role FROM people WHERE uid='77'").fetchone()[0] == "adm"
+        assert own.admins == ["1"]
+        assert core.role_of(own, "11") == core.role_of(own, "77") == "member"
+        assert core.draft_recipients({"platform": "max"}, own) == ["1"]
+        text, rows = run(core.on_menu(own, "1", "m:pset:77"))
+        assert "участник" in text and not any("m:prole" in value for row in rows for _, value in row)
+        assert "MAX_ADMINS" in run(core.on_menu(own, "1", "m:prole:adm:77"))[0]
+        seed(space)
+
+    for uid in (11, 77):
+        run(ad.handle({"update_type": "bot_started", "user": {"user_id": uid}}))
+        assert messages[-1] == (str(uid), own.HELLO, None)
+        for action in ("m:admin", "m:post_settings", "d:show:1:1"):
+            run(ad.handle(callback(uid, f"w:{space.id}:{action}")))
+            assert core.SUBMISSION_HELP in messages[-1][1] and messages[-1][2] is None
+        assert spaces.stamp(message("Фото с описанием", uid, photo=True))["message"]["_space"] == space.id
+    run(ad.handle(callback(1, f"w:{space.id}:m:post_settings")))
+    assert messages[-1][2]

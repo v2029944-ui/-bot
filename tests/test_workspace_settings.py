@@ -886,12 +886,17 @@ async def pilot(workers):
     ad = core.ADAPTERS['max']
     assert ad.channel == '-110'
     assert spaces.root().name == 'Название из базы'
-    assert core.is_admin(ad, '22') and not core.is_global_admin(ad, '22')
+    assert spaces.only_global_admins()
+    assert core.role_of(ad, '22') == 'member'
     assert core.is_global_admin(ad, '1')
     assert core.role_of(ad, '77') is None  # stale env must not restore a removed member
     assert core.role_of(ad, '78') == 'member'
     assert 'tg' not in core.ADAPTERS
     assert spaces.get(CHILD).memory['ADAPTERS']['tg'].channel == '-201'
+    with spaces.enter(spaces.get(CHILD)):
+        own = core.ADAPTERS['max']
+        assert core.role_of(own, '11') == 'member'
+        assert own.admins == ['1']
     assert core.db.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
 main.serve = pilot
 asyncio.run(main.main())
