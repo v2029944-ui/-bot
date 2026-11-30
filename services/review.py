@@ -74,12 +74,16 @@ async def on_action(adapter: core.Adapter, user_id, action: str, did: int, attem
     if d["status"] != "pending":
         return True, "Этот пост уже обработан."
     if action == "show":  # из напоминания: показываем актуальный вариант, даже если пост уже пересоздали
-        if adapter.name == "max":
-            spaces.select_draft_workspace(user_id)
         await adapter.send_for_approval(str(user_id), did, d["photo"], d["post"], **core.media_kw(d))
         return False, ""
     if d["attempts"] != attempt:
         return True, "Это устаревший вариант. Используйте последнее сообщение с постом."
+    if action == "source":
+        if not spaces.INSTALLED:
+            return False, "Черновик основного пространства."
+        space = spaces.CURRENT.get()
+        name = space.name if space else spaces.root().name
+        return False, f"Пространство: {name} (№{spaces.active_id()})."
     options = json.loads(d.get("candidates") or "[]")
     if action.startswith("choose_"):
         index = action.removeprefix("choose_")
@@ -139,7 +143,7 @@ async def on_action(adapter: core.Adapter, user_id, action: str, did: int, attem
     if action in ("edit", "rejectcustom", "redoc"):
         if adapter.name == "max":
             spaces.clear_root_workspace_input(user_id)
-            spaces.select_draft_workspace(user_id, for_input=True)
+            spaces.select_for_draft_input(user_id)
         post_footer.WAITING.pop((adapter.name, str(user_id)), None)
 
     if action in ("redo", "change", "length", "back"):

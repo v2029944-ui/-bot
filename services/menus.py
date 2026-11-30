@@ -1,5 +1,9 @@
 """Меню, правила и текстовые диалоги."""
 
+from datetime import datetime
+from heapq import merge
+from itertools import islice
+
 import command_context
 import comparison
 import core
@@ -17,6 +21,7 @@ MANAGEMENT_ACTIONS = {
     "spaces_archive", "space_archive", "space_restore", "space_apply",
 }
 COMMON_RULE_ACTIONS = {"common_rules", "common_rules_set", "common_rule_set", "common_add", "common_del"}
+PENDING_PAGE_SIZE = 8
 
 
 def input_snapshot(adapter, uid):
@@ -178,6 +183,11 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
         return cancel_input(adapter, uid, payload)
     parts = payload.split(":")
     act = parts[1] if len(parts) > 1 else "menu"
+    if parts[:3] == ["m", "pending", "all"]:
+        if not spaces.INSTALLED or not core.is_global_admin(adapter, uid):
+            return "⛔ Общий список доступен только главному администратору.", None
+        page = int(parts[3]) if len(parts) == 4 and parts[3].isascii() and parts[3].isdecimal() and len(parts[3]) < 8 else 0
+        return _global_pending_view(uid, page)
     common = act in COMMON_RULE_ACTIONS
     if common and (not spaces.INSTALLED or not core.is_global_admin(adapter, uid)):
         return "⛔ Общие правила меняет только главный администратор из панели управления.", None
@@ -368,8 +378,7 @@ async def status_view(adapter, uid, *, workspace=False):
     return text, [[("🧪 Проверить нейросеть (платно)", "m:check_llm")]]
 
 
-def pending_view(adapter, page=0, uid=None):
-    from datetime import datetime
+def _pending_filter(adapter, uid):
     clauses = ["status='pending'"]
     args: list[str | None] = []
     if uid is None or not core.can_manage_draft(adapter, uid, {"platform": adapter.name, "author_id": str(uid)}):
@@ -384,31 +393,78 @@ def pending_view(adapter, page=0, uid=None):
                      if core._approval_adapter({"platform": r[0]}, adapter) is adapter]
         clauses.append("(" + " OR ".join("platform IS ?" for _ in platforms) + ")" if platforms else "0")
         args.extend(platforms)
-    where = " AND ".join(clauses)
+    return " AND ".join(clauses), args
+
+
+def _pending_page(page, total):
+    return min(max(0, page), max(0, (total - 1) // PENDING_PAGE_SIZE))
+
+
+def pending_view(adapter, page=0, uid=None):
+    where, args = _pending_filter(adapter, uid)
     total = core.db.execute("SELECT COUNT(*) FROM drafts WHERE " + where, args).fetchone()[0]
-    page = min(max(0, page), max(0, (total - 1) // 8))
-    drafts = core.db.execute("SELECT * FROM drafts WHERE " + where + " ORDER BY created,id LIMIT 8 OFFSET ?",
-                            (*args, page * 8)).fetchall()
-    lines = [f"📋 На проверке: {total}. Страница {page + 1}."]
+    page = _pending_page(page, total)
+    drafts = core.db.execute("SELECT * FROM drafts WHERE " + where + " ORDER BY created,id LIMIT ? OFFSET ?",
+                            (*args, PENDING_PAGE_SIZE, page * PENDING_PAGE_SIZE)).fetchall()
+    return _render_pending(((None, "", row) for row in drafts), total, page, "m:pending", "На проверке")
+
+
+def _workspace_pending_entries(db, sid, name, where, args):
+    for row in db.execute("SELECT id,author_name,source_text,post,created,attempts,published_to,publish_errors "
+                          "FROM drafts WHERE " + where + " ORDER BY created,id", args):
+        yield sid, name, row
+
+
+def _global_pending_view(uid, page):
+    root = spaces.root()
+    ready = root.db.execute("SELECT id,name FROM workspaces WHERE state='ready'").fetchall()
+    workspaces = [(row["id"], row["name"], spaces.OPEN[row["id"]]) for row in ready if row["id"] in spaces.OPEN]
+    if not spaces.management_only():
+        workspaces.append((0, root.name, None))
+    total = 0
+    sources = []
+    for sid, name, space in workspaces:
+        with spaces.enter(space):
+            db = space.db if space is not None else root.db
+            adapter = core.ADAPTERS["max"]
+            where, args = _pending_filter(adapter, uid)
+            count = db.execute("SELECT COUNT(*) FROM drafts WHERE " + where, args).fetchone()[0]
+            if count:
+                total += count
+                sources.append(_workspace_pending_entries(db, sid, name, where, args))
+    page = _pending_page(page, total)
+    offset = page * PENDING_PAGE_SIZE
+    drafts = merge(*sources, key=lambda entry: (entry[2]["created"], entry[0], entry[2]["id"]))
+    return _render_pending(islice(drafts, offset, offset + PENDING_PAGE_SIZE), total, page,
+                           "m:pending:all", "На проверке во всех пространствах")
+
+
+def _render_pending(entries, total, page, action, title):
+    lines = [f"📋 {title}: {total}. Страница {page + 1}."]
     rows = []
-    for row in drafts:
+    for sid, workspace_name, row in entries:
         d = dict(row)
+        scope = f"{' '.join(workspace_name.split())[:80]} (№{sid}) · " if sid is not None else ""
+        prefix = f"w:{sid}:" if sid is not None else ""
+        label = f"№{d['id']} · пространство №{sid}" if sid is not None else f"№{d['id']}"
         date = datetime.fromtimestamp(d["created"], ops._tz()).strftime("%d.%m %H:%M")
         name = (d["author_name"] or "Сотрудник")[:40]
-        snippet = " ".join((d["post"] or d["source_text"]).split())[:120]
+        snippet = " ".join((d["post"] or d["source_text"] or "").split())[:120]
+        if sid is not None:
+            snippet = snippet.encode("utf-16-le")[:200].decode("utf-16-le", errors="ignore")
         partial = " · публикация не завершена" if d["published_to"] else ""
-        lines.append(f"\n№{d['id']} · {name} · {date}{partial}\n{snippet}")
-        rows.append([(f"📨 Открыть №{d['id']}", f"d:show:{d['id']}:{d['attempts']}")])
+        lines.append(f"\n№{d['id']} · {scope}{name} · {date}{partial}\n{snippet}")
+        rows.append([(f"📨 Открыть {label}", f"{prefix}d:show:{d['id']}:{d['attempts']}")])
         if d["published_to"] or d.get("publish_errors") != "{}":
-            rows.append([(f"📊 Публикация №{d['id']}", f"d:pubstatus:{d['id']}:{d['attempts']}")])
+            rows.append([(f"📊 Публикация {label}", f"{prefix}d:pubstatus:{d['id']}:{d['attempts']}")])
     nav = []
     if page:
-        nav.append(("← Назад", f"m:pending:{page - 1}"))
-    if (page + 1) * 8 < total:
-        nav.append(("Далее →", f"m:pending:{page + 1}"))
+        nav.append(("← Назад", f"{action}:{page - 1}"))
+    if (page + 1) * PENDING_PAGE_SIZE < total:
+        nav.append(("Далее →", f"{action}:{page + 1}"))
     if nav:
         rows.append(nav)
-    rows.append([("🔄 Обновить список", f"m:pending:{page}")])
+    rows.append([("🔄 Обновить список", f"{action}:{page}")])
     return "\n".join(lines), rows
 
 

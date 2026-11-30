@@ -336,24 +336,17 @@ def select_for_user(uid, sid):
     db.commit()
 
 
-def select_draft_workspace(uid, *, for_input=False):
+def select_for_draft_input(uid):
     if not INSTALLED:
         return
     uid = str(uid)
     sid = active_id()
-    selected = root().db.execute("SELECT sid FROM workspace_routes WHERE uid=?", (uid,)).fetchone()
     key = ("max", uid)
     memories = {0: root().memories, **{space_id: space.memory for space_id, space in OPEN.items()}}
-    waits = ("WAITING", "WAITING_EDIT", "WAITING_REJECT")
-    if for_input:
-        for space_id, memory in memories.items():
-            if space_id != sid:
-                for name in waits:
-                    memory[name].pop(key, None)
-    elif selected and selected["sid"] != sid:
-        old = memories.get(selected["sid"], {})
-        if any(key in old.get(name, {}) for name in waits):
-            return
+    for space_id, memory in memories.items():
+        if space_id != sid:
+            for name in ("WAITING", "WAITING_EDIT", "WAITING_REJECT"):
+                memory[name].pop(key, None)
     select_for_user(uid, sid)
 
 
@@ -467,6 +460,10 @@ async def route_message(adapter, message, source_key):
     return False
 
 
+def is_review_inbox(payload: str) -> bool:
+    return payload == "m:pending:all" or payload.startswith("m:pending:all:")
+
+
 async def route_update(adapter, update):
     if not INSTALLED or getattr(adapter, "workspace_id", None) != 0 or update.get("_routed"):
         return False
@@ -507,7 +504,8 @@ async def route_update(adapter, update):
                 return True
             # A confirmation or cancel button belongs to its original dialog.
             # An old button must not redirect text away from the current space.
-            if _root_allows(uid) and not payload.startswith(("d:", "m:space_save:", "m:space_apply:", "m:cancel")) and (
+            if _root_allows(uid) and not is_review_inbox(payload) and not payload.startswith(
+                    ("d:", "m:space_save:", "m:space_apply:", "m:cancel")) and (
                     not archived_selection(uid) or (global_admin(uid) and payload == "m:root_workspace")):
                 select_for_user(uid, 0)
             # Разворачиваем namespace основного пространства, не перенаправляя по владельцу.
