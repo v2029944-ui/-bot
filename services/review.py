@@ -27,7 +27,7 @@ def _invalidate_revision(adapter: core.Adapter, did: int, revision: int):
 async def _apply_edit(adapter: core.Adapter, user_id, did: int, attempt: int, text: str) -> tuple[bool, str]:
     """Администратор прислал текст: сохраняем новый вариант и доставляем администраторам
     с кнопками. Возвращает (ждать ли текст дальше, сообщение)."""
-    text = text.strip()
+    text = spaces.strip_review_workspace_heading(text.strip()).strip()
     if not text:
         return True, "Пустой текст. Пришлите исправленный пост или нажмите «Отмена»."
     d = core.get(did)
@@ -197,7 +197,10 @@ async def on_action(adapter: core.Adapter, user_id, action: str, did: int, attem
         marks = core._parse_marks(d.get("published_to"))
         targets = [names.get(t.name, t.name) for t in core.publication_targets(d, adapter)
                    if marks.get(t.name) != "done"]
-        preview = d["post"][:200] + ("…" if len(d["post"]) > 200 else "")
+        post = d["post"]
+        if not marks and d.get("publish_progress") in (None, "", "{}"):
+            post = spaces.strip_review_workspace_heading(post)
+        preview = post[:200] + ("…" if len(post) > 200 else "")
         channels = core.publication_channels(core.publication_targets(d, adapter))
         destination = ", ".join(f"{name}: {channel}" for name, channel in channels.items())
         token = publication.PROMPT_CHANNELS.set(channels)

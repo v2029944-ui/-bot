@@ -88,6 +88,31 @@ def active_id():
     return CURRENT.get().id if CURRENT.get() else 0
 
 
+def review_workspace_heading():
+    if not INSTALLED:
+        return ""
+    space = CURRENT.get()
+    name = space.name if space else root().name
+    return f"Пространство: {' '.join(name.split())[:80]} (№{active_id()})"
+
+
+def strip_review_workspace_heading(text):
+    heading = review_workspace_heading()
+    if not heading:
+        return text
+    bare = heading.rsplit(" (№", 1)[0]
+    suffix = f" (№{active_id()})"
+    while text:
+        first, _, rest = text.partition("\n")
+        first = first.strip()
+        body = rest.lstrip("\r\n")
+        numbered = first.startswith("Пространство: ") and first.endswith(suffix)
+        if not numbered and (first != bare or body == rest):
+            break
+        text = body
+    return text
+
+
 @contextmanager
 def enter(space):
     token = CURRENT.set(space)
