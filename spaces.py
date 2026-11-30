@@ -1113,7 +1113,7 @@ async def member_input(adapter, uid, text):
     await adapter.send_menu(uid, "Человек добавлен в это пространство.", core.menu_for(adapter, uid))
     try:
         name = CURRENT.get().name if CURRENT.get() else root().name if INSTALLED else "Основное"
-        await adapter.notify(parts[0], f"Вы добавлены в пространство «{name}». Отправьте материал с подписью.")
+        await adapter.send_menu(parts[0], f"Вы добавлены в пространство «{name}». Отправьте материал с подписью.", None)
     except Exception:
         await adapter.notify(uid, "Приветствие не доставлено. Попросите человека открыть чат с ботом.")
     return True

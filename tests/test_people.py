@@ -118,7 +118,8 @@ def test_add_by_id_replaces_unsupported_invites(button):
     assert "ID человека" in menu(a, "1", button)[0]
     assert run(core.on_text(a, "1", "77\nсотрудник"))
     assert "77" in a.allowed and "77" not in a.approvers
-    assert any("Основное" in o[2] for o in a.sent("menu") if o[1] == "77")
+    welcome = [message for message in a.sent("menu") if message[1] == "77"]
+    assert len(welcome) == 1 and "Основное" in welcome[0][2] and welcome[0][3] is None
 
 
 @pytest.mark.parametrize("uid", ["0", "001", "１２３", "12345678901234567890", "-77"])
