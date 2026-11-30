@@ -162,7 +162,7 @@ def test_management_panel_has_global_tools_and_separates_workspace_actions(runti
     text, rows = run(core.on_menu(ad, "1", "m:admin"))
     assert text == "Управление ботом"
     assert {payload for line in rows for _, payload in line} == {
-        "m:spaces", "m:pending:all", "m:common_rules", "m:service",
+        "m:spaces", "m:pending:all:0", "m:common_rules", "m:service",
     }
     _, service = run(core.on_menu(ad, "1", "m:service"))
     assert {payload for line in service for _, payload in line} == {"m:status", "m:inbox", "m:upd"}
@@ -173,7 +173,7 @@ def test_management_panel_has_global_tools_and_separates_workspace_actions(runti
     with spaces.enter(spaces.get(child["id"])):
         text, rows = run(core.on_menu(core.ADAPTERS["max"], "1", "m:admin"))
         assert any(payload == "m:pending" for line in rows for _, payload in line)
-        assert any(payload == "w:0:m:pending:all" for line in rows for _, payload in line)
+        assert any(payload == "w:0:m:pending:all:0" for line in rows for _, payload in line)
         assert any(payload == "w:0:m:admin" for line in rows for _, payload in line)
 
 
