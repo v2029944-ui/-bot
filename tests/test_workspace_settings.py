@@ -202,7 +202,7 @@ def test_max_navigation_opens_central_menu_and_keeps_team_actions_role_gated(run
     with spaces.enter(spaces.get(sid)):
         assert ("max", "1") not in core.WAITING_EDIT
     assert "Люди" in press(1, "m:people")[1]
-    assert press(77, "m:admin") == ("77", "⛔ Меню доступно только администратору.", None)
+    assert press(77, "m:admin") == ("77", "⛔ Меню доступно только администратору. " + core.SUBMISSION_HELP, None)
     for payload in ("m:people", "m:post_settings", "m:service"):
         assert press(77, payload)[2] is None
     run(ad.handle({"update_type": "bot_started", "user": {"user_id": 77}}))
