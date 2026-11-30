@@ -47,6 +47,8 @@ def test_switch_to_another_team_explicitly_cancels_edit_without_touching_draft(r
 
 def test_current_admin_menu_replaces_team_menus_and_displays_clear_scope(runtime, monkeypatch):
     ad, _ = runtime
+    core.db.execute("DELETE FROM max_ui")
+    core.db.commit()
     first = spaces.get(create(ad)["id"])
     second = spaces.get(create(ad, 22, -102)["id"])
     seed(first)
