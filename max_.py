@@ -111,6 +111,7 @@ def _id(x):
 class Max(core.Adapter):
     supports_review_preflight = True
     name = "max"
+    global_admin_only = False
     supports_approval_resume = True
 
     def __init__(self, token, channel, approvers, employees, admins=()):

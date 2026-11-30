@@ -126,12 +126,14 @@ async def main():
     if telegram:
         core.ADAPTERS["tg"] = Telegram(need("TG_TOKEN"), telegram)
     admins = ids("MAX_ADMINS")
-    core.ADAPTERS["max"] = Max(need("MAX_TOKEN"), max_channel,
-                                [] if primary else ids("MAX_APPROVERS"), [] if primary else ids("MAX_EMPLOYEES"),
-                                list(dict.fromkeys([*admins, primary["owner"]])) if primary else admins)
-    core.ADAPTERS["max"].global_admins = admins
-    if ids("MAX_ADMINS"):
-        log.info("MAX_ADMINS задан: новые люди добавляются кнопками (заявки)")
+    maximum = Max(need("MAX_TOKEN"), max_channel,
+                  [] if primary else ids("MAX_APPROVERS"), [] if primary else ids("MAX_EMPLOYEES"),
+                  list(dict.fromkeys([*admins, primary["owner"]])) if primary else admins)
+    maximum.global_admins = admins
+    maximum.global_admin_only = bool(admins)
+    core.ADAPTERS["max"] = maximum
+    if admins:
+        log.info("Управление доступно только аккаунтам из MAX_ADMINS")
     elif core.ADAPTERS["max"].allowed is None:
         log.warning("MAX_EMPLOYEES пуст: материалы может прислать кто угодно")
     working = [core.ADAPTERS["max"]]
