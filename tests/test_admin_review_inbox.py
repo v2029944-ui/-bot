@@ -1,6 +1,7 @@
 from conftest import run
 from test_admin_menu_button import Api, buttons
 from test_restart_navigation import callback, connect
+from test_review_card_cleanup import ReviewApi
 from test_workspace_settings import create
 from test_workspace_settings import runtime as runtime
 
@@ -49,12 +50,12 @@ def test_global_inbox_pages_across_workspaces_and_excludes_inactive_sources(runt
     assert "Скрытый" not in text and "Уже опубликовано" not in text
     assert payloads(rows)[:4] == ["w:0:d:show:1:1", f"w:{first.id}:d:show:1:3",
                                   f"w:{first.id}:d:pubstatus:1:3", f"w:{second.id}:d:show:1:1"]
-    assert rows[-2] == [("Далее →", "m:pending:all:1")]
+    assert rows[-3] == [("Далее →", "m:pending:all:1")]
 
     text, rows = run(core.on_menu(ad, "1", "m:pending:all:999"))
     assert "Страница 2." in text
     assert payloads(rows) == [f"w:{second.id}:d:show:7:1", f"w:{second.id}:d:show:8:1",
-                             "m:pending:all:0", "m:pending:all:1"]
+                             "m:pending:all:0", "m:pending:all:1", "m:pending:all:clear"]
 
     root_db.execute("INSERT INTO settings(key,value) VALUES('root_management_only','1')")
     root_db.commit()
@@ -203,3 +204,73 @@ def test_review_recreates_missing_message_but_does_not_post_when_edit_denied(run
     run(ad.handle(callback(1, "w:0:m:pending:all:0", "m1")))
     assert ad._ui("review-inbox:1")["menu"] == "m1"
     assert sum("На проверке во всех пространствах" in post[3]["text"] for post in api.of("POST")) == 1
+
+
+
+def test_bulk_clear_requires_admin_and_only_discards_the_confirmed_revisions(runtime, monkeypatch, request):
+    ad, _ = runtime
+    request.addfinalizer(lambda: ad._ui_set("review-inbox:1", menu=None))
+    core.db.execute("DELETE FROM max_ui")
+    core.db.commit()
+    first = spaces.get(create(ad)["id"])
+    second = spaces.get(create(ad, 22, -102)["id"])
+    own, other = (space.memory["ADAPTERS"]["max"] for space in (first, second))
+    for did in range(1, 10):
+        draft(first.db, did, f"Черновик {did}", did)
+    draft(second.db, 1, "Черновик второй команды", 1)
+    draft(second.db, 2, "Начатая публикация", 2, published_to="tg")
+    draft(second.db, 3, "Неизвестный результат", 3, published_to="max?")
+    draft(second.db, 4, "Часть уже отправлена", 4)
+    second.db.execute("UPDATE drafts SET publish_progress=? WHERE id=4", ('{"tg":{"media":true}}',))
+    second.db.commit()
+    assert "нет прав" in run(core.on_menu(ad, "99", "m:pending:all:clear"))[0]
+    with spaces.enter(first):
+        assert "главному администратору" in run(core.on_menu(own, "11", "m:pending:all:clear"))[0]
+
+    api = ReviewApi()
+    connect(monkeypatch, api, [ad, own, other])
+
+    async def scenario():
+        with spaces.enter(first):
+            await own.send_for_approval("1", 1, None, "Карточка к удалению")
+        with spaces.enter(second):
+            await other.send_for_approval("1", 1, None, "Карточка второй команды к удалению")
+            await other.send_for_approval("1", 2, None, "Карточка активной публикации")
+        await ad.notify("99", "Подтверждение от автора")
+        await ad.handle(callback(1, "w:0:m:pending:all:0"))
+        mid = f"m{api.n}"
+
+        async def confirm_button():
+            await ad.handle(callback(1, "w:0:m:pending:all:clear", mid))
+            prompt = api.messages[mid]
+            assert "Всего к удалению: 10" in prompt["text"]
+            return next(button["payload"] for button in buttons(prompt) if button["text"] == "Да, удалить все")
+
+        cancelled = await confirm_button()
+        assert first.db.execute("SELECT COUNT(*) FROM drafts WHERE status='deleted'").fetchone()[0] == 0
+        await ad.handle(callback(1, "w:0:m:pending:all:0", mid))
+        await ad.handle(callback(1, cancelled, mid))
+        assert "Подтверждение устарело" in api.messages[mid]["text"]
+
+        confirmed = await confirm_button()
+        draft(first.db, 10, "Новый черновик", 10)
+        first.db.execute("UPDATE drafts SET attempts=2 WHERE id=2")
+        first.db.execute("UPDATE drafts SET published_to='max?' WHERE id=3")
+        first.db.commit()
+        await ad.handle(callback(1, confirmed, mid))
+        assert "Черновиков удалено: 8. Пропущено: 2." in api.messages[mid]["text"]
+        assert {row[0] for row in first.db.execute("SELECT id FROM drafts WHERE status='pending'")} == {2, 3, 10}
+        assert {row[0] for row in second.db.execute("SELECT id FROM drafts WHERE status='pending'")} == {2, 3, 4}
+        await ad.handle(callback(1, confirmed, mid))
+        assert "Подтверждение устарело" in api.messages[mid]["text"]
+        assert first.db.execute("SELECT status FROM drafts WHERE id=10").fetchone()[0] == "pending"
+
+        with spaces.enter(first):
+            await own.cleanup_stale_buttons()
+        with spaces.enter(second):
+            await other.cleanup_stale_buttons()
+        assert {"m1", "m2"} <= set(api.mids("DELETE"))
+        assert {"m3", "m4", mid} <= set(api.messages)
+        assert len(api.of("POST")) == 5
+
+    run(scenario())
