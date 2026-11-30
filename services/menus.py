@@ -13,10 +13,9 @@ import ops
 import post_footer
 import spaces
 from services import monitoring
-from services.people import workspace_menu
 
 MANAGEMENT_ACTIONS = {
-    "admin", "menu", "status", "check_llm", "inbox", "inretry", "upd", "updgo", "root_mode",
+    "admin", "menu", "status", "check_llm", "inbox", "inretry", "upd", "updgo", "service",
     "spaces", "space_add", "space", "space_fields", "space_edit", "space_save", "space_check",
     "spaces_archive", "space_archive", "space_restore", "space_apply",
 }
@@ -183,6 +182,12 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
         return cancel_input(adapter, uid, payload)
     parts = payload.split(":")
     act = parts[1] if len(parts) > 1 else "menu"
+    if act in ("root_mode", "root_workspace"):
+        if not spaces.INSTALLED or not core.is_global_admin(adapter, uid):
+            return core.SUBMISSION_HELP, None
+        if act == "root_workspace" and not spaces.management_only():
+            return spaces.settings_card(0)
+        return "Управление ботом", core.menu_for(adapter, uid)
     if parts[:3] == ["m", "pending", "all"]:
         if not spaces.INSTALLED or not core.is_global_admin(adapter, uid):
             return "⛔ Общий список доступен только главному администратору.", None
@@ -195,7 +200,7 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
         if not core.is_global_admin(adapter, uid):
             return "Откройте рабочее пространство или попросите администратора добавить вас в команду.", None
         if (act not in MANAGEMENT_ACTIONS and not common) or payload == "m:status:workspace":
-            return "Служебный режим №0. Действия с постами доступны в рабочих пространствах.", core.menu_for(adapter, uid)
+            return "Выберите команду в «Команды и люди».", core.menu_for(adapter, uid)
     if payload == "m:check_llm":
         if not core.can_status(adapter, uid):
             return "⛔ Проверка нейросети доступна администратору.", None
@@ -232,10 +237,13 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
         parts = parts[:-1]
     else:
         confirmation.pop(key, None)
-    if act == "root_mode":
-        return spaces.management_mode_menu(adapter, uid, parts)
-    if act == "root_workspace" and spaces.INSTALLED and core.is_global_admin(adapter, uid):
-        return "Рабочее меню №0", workspace_menu(adapter, uid)
+    if act == "service":
+        if not core.is_admin(adapter, uid):
+            return core.SUBMISSION_HELP, None
+        rows = [[("📊 Статус", "m:status"), ("📥 Очередь материалов", "m:inbox")]]
+        if core.is_global_admin(adapter, uid):
+            rows.append([("🔄 Обновить", "m:upd")])
+        return "Обслуживание", rows
     if act in ("post_settings", "rules", "rules_set", "rule_set", "del", "add") and not core.is_admin(adapter, uid):
         return "⛔ Настройки меняет только администратор.", None
     if act == "post_settings":
@@ -302,10 +310,10 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
         return post_footer.view()
     if act in ("admin", "menu") and spaces.INSTALLED and core.is_global_admin(adapter, uid):
         return "Управление ботом", core.menu_for(adapter, uid)
-    if act == "admin":
+    if act in ("admin", "menu"):
+        if not core.is_admin(adapter, uid):
+            return core.SUBMISSION_HELP, None
         return "Меню администратора:", core.menu_for(adapter, uid)
-    if act == "menu" and not core.is_admin(adapter, uid):
-        return core.SUBMISSION_HELP, None
     if act == "pending":
         if not core.is_admin(adapter, uid):
             return "⛔ Посты проверяет и публикует администратор. Присылайте фото или видео с подписью.", None

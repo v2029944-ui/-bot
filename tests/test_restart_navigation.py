@@ -28,7 +28,7 @@ def callback(uid, payload, mid=None):
             "message": {"body": {"mid": mid}} if mid else None}
 
 
-def test_restart_and_update_notice_buttons_stay_in_owners_space(runtime, monkeypatch, tmp_path):
+def test_restart_and_update_notices_link_to_main_admin_menu(runtime, monkeypatch, tmp_path):
     root_ad, _ = runtime
     row = create(root_ad, 1)
     space = spaces.get(row["id"])
@@ -44,7 +44,7 @@ def test_restart_and_update_notice_buttons_stay_in_owners_space(runtime, monkeyp
     run(core.announce_start())
     notice = api.of("POST")[-1][3]
     assert "Ждут согласования: 1." in notice["text"] and "7." not in notice["text"]
-    assert [b["payload"] for b in buttons(notice)] == [f"w:{space.id}:m:admin"]
+    assert [b["payload"] for b in buttons(notice)] == ["w:0:m:admin"]
     # Sending notices must not rewrite routing or close persisted input.
     assert spaces.root().db.execute("SELECT sid FROM workspace_routes WHERE uid='1'").fetchone()[0] == 0
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
@@ -52,10 +52,13 @@ def test_restart_and_update_notice_buttons_stay_in_owners_space(runtime, monkeyp
     run(ops.announce_update_result())
     result = api.of("POST")[-1][3]
     assert "Бот обновлён" in result["text"]
-    assert [b["payload"] for b in buttons(result)] == [f"w:{space.id}:m:admin"]
-    run(root_ad.handle(callback(1, f"w:{space.id}:m:admin")))
+    assert [b["payload"] for b in buttons(result)] == ["w:0:m:admin"]
+    run(root_ad.handle(callback(1, "w:0:m:admin")))
     menu = api.of("POST")[-1][3]
-    assert "Меню администратора" in menu["text"] and space.name in menu["text"]
+    assert menu["text"] == "Управление ботом"
+    assert {b["payload"] for b in buttons(menu)} == {
+        "w:0:m:pending:all", "w:0:m:spaces", "w:0:m:common_rules", "w:0:m:service",
+    }
     assert not any("Эта кнопка относится" in call[3]["text"] for call in api.of("POST"))
 
 
@@ -119,7 +122,7 @@ def test_notifications_preserve_open_dialog_in_other_space(runtime, monkeypatch)
     api = Api()
     connect(monkeypatch, api, [root_ad, first.memory["ADAPTERS"]["max"], second.memory["ADAPTERS"]["max"]])
     run(core.announce_start())
-    assert any(b["payload"] == f"w:{second.id}:m:admin" for b in buttons(api.of("POST")[-1][3]))
+    assert any(b["payload"] == "w:0:m:admin" for b in buttons(api.of("POST")[-1][3]))
     with spaces.enter(second):
         assert core.WAITING_EDIT[("max", "1")] == (10, 2)
     assert spaces.for_user("1") == first.id
