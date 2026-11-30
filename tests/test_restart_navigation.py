@@ -57,7 +57,7 @@ def test_restart_and_update_notices_link_to_main_admin_menu(runtime, monkeypatch
     menu = api.of("POST")[-1][3]
     assert menu["text"] == "Управление ботом"
     assert {b["payload"] for b in buttons(menu)} == {
-        "w:0:m:pending:all", "w:0:m:spaces", "w:0:m:common_rules", "w:0:m:service",
+        "w:0:m:pending:all:0", "w:0:m:spaces", "w:0:m:common_rules", "w:0:m:service",
     }
     assert not any("Эта кнопка относится" in call[3]["text"] for call in api.of("POST"))
 

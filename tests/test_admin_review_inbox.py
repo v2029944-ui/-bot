@@ -136,3 +136,27 @@ def test_global_callbacks_open_matching_drafts_without_switching_inbox_route(run
     assert opened == [(second.id, "1", 1, "Черновик второй команды")]
     run(ad.handle(callback(1, f"w:{second.id}:d:pubstatus:1:1")))
     assert second.name in api.of("POST")[-1][3]["text"]
+
+
+def test_review_open_and_refresh_replace_source_menu_after_success(runtime, monkeypatch):
+    ad, _ = runtime
+    core.db.execute("DELETE FROM max_ui")
+    core.db.commit()
+    api = Api()
+    connect(monkeypatch, api, [ad])
+
+    def press(payload, mid=None):
+        run(ad.handle(callback(1, payload, mid)))
+        return f"m{api.n}", api.of("POST")[-1][3]
+
+    home, menu = press("w:0:m:admin")
+    action = next(button["payload"] for button in buttons(menu) if button["text"] == "На проверке")
+    queue, body = press(action, home)
+    refresh = next(button["payload"] for button in buttons(body) if "Обновить список" in button["text"])
+    newest, _ = press(refresh, queue)
+    assert [req[2]["message_id"] for req in api.of("DELETE")] == [home, queue]
+
+    latest, _ = press(refresh, "stale-queue-from-before-restart")
+    assert [req[2]["message_id"] for req in api.of("DELETE")][-2:] == [newest, "stale-queue-from-before-restart"]
+    assert ad._ui("review-inbox:1")["menu"] == latest
+    ad._ui_set("review-inbox:1", menu=None)

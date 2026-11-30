@@ -26,6 +26,7 @@ import max_tls
 import post_footer
 import spaces
 from services import publication
+from services.people import REVIEW_ALL_BUTTON
 
 log = logging.getLogger("max")
 API = "https://platform-api2.max.ru"
@@ -803,7 +804,7 @@ class Max(core.Adapter):
             preview["max"] = preview.get("tg", "")
         inbox = []
         if spaces.INSTALLED and spaces.global_admin(approver):
-            inbox = [[{"type": "callback", "text": "📋 На проверке во всех пространствах", "payload": "w:0:m:pending:all"}]]
+            inbox = [[{"type": "callback", "text": REVIEW_ALL_BUTTON, "payload": "w:0:m:pending:all"}]]
 
         def heading_button(label):
             return [[{"type": "callback", "text": label, "payload": f"d:source:{did}:{n}"}]] if label else []
@@ -911,6 +912,10 @@ class Max(core.Adapter):
         if old and old != new:
             deleted.add(old)
             await self._delete(old, user_id)
+        source_menu = nav.get("review_source_menu")
+        if source_menu and source_menu != new and source_menu not in deleted:
+            deleted.add(source_menu)
+            await self._delete(source_menu, user_id)
         if menu_key == user_id and spaces.global_admin(user_id) and not nav.get("keep_team_menu"):
             current = spaces.CURRENT.get()
             for space in [None, *spaces.OPEN.values()]:
@@ -1265,6 +1270,10 @@ class Max(core.Adapter):
         ctx: dict[str, Any] = {
             "uid": str(uid), "sent_menu": False, "review_inbox": review_inbox, "global_menu": global_menu,
         }
+        if pressed and review_inbox:
+            # Page callbacks belong to menu screens. The bare shortcut is also sent under draft cards.
+            if payload.startswith("m:pending:all:") or pressed == self._ui(uid)["menu"]:
+                ctx["review_source_menu"] = pressed
         parts = payload.split(":")
         if pressed and len(parts) == 4 and parts[0] == "d" and parts[1] in ("redo", "change", "length", "back"):
             ctx["inline_mid"] = pressed
