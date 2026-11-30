@@ -2,7 +2,6 @@
 import asyncio
 import contextvars
 import hashlib
-import html
 import json
 import logging
 import os
@@ -769,19 +768,10 @@ class Max(core.Adapter):
         core.db.commit()
 
     @staticmethod
-    def _approval_text(post, model=None):
+    def _approval_label(model=None):
         workspace = spaces.review_workspace_heading()
-        if model is None:
-            return post, workspace
-        model_label = f"Модель: {model}"
-        header = model_label + "\n\n"
-        plain = post.plain if isinstance(post, post_footer.LinkedPost) else post
-        formatted = html.escape(header) + post if isinstance(post, post_footer.LinkedPost) else header + post
-        if len(formatted.encode("utf-16-le")) // 2 <= 4000:
-            if isinstance(post, post_footer.LinkedPost):
-                formatted = post_footer.LinkedPost(formatted, header + plain)
-            return formatted, workspace
-        return post, " · ".join(label for label in (workspace, model_label) if label)[:128]
+        model_label = f"Модель: {model}" if model else ""
+        return " · ".join(label for label in (workspace, model_label) if label)[:128]
 
     async def send_for_approval(self, approver, did, photo, post, silent=False, video=None, media=None, resume=False):
         def require_access():
@@ -797,7 +787,7 @@ class Max(core.Adapter):
         settings = post_footer.for_draft(did)
         unpublished = not core._parse_marks(d.get("published_to")) and d.get("publish_progress") in (None, "", "{}")
         if unpublished:
-            post = spaces.strip_review_workspace_heading(post)
+            post = comparison.strip_review_labels(post, d)
         preview = dict(settings)
         if not preview.get("max"):
             preview["max"] = preview.get("tg", "")
@@ -827,8 +817,9 @@ class Max(core.Adapter):
                     delivered_mids.append(saved_mid)
                     delivered += 1
                     continue
-                option_post = spaces.strip_review_workspace_heading(option["post"]) if unpublished else option["post"]
-                content, label = self._approval_text(post_footer.render(option_post, "max", preview), option["model"])
+                option_post = comparison.strip_review_labels(option["post"], d) if unpublished else option["post"]
+                content = post_footer.render(option_post, "max", preview)
+                label = self._approval_label(option["model"])
                 rows = [[{"type": "callback", "text": "✅ Выбрать этот вариант", "payload": f"d:choose_{index}:{did}:{n}"}],
                         [{"type": "callback", "text": "🔁 Заново", "payload": f"d:redo:{did}:{n}"}],
                         [{"type": "callback", "text": "❌ Отклонить материал", "payload": f"d:del:{did}:{n}"}]]
@@ -843,7 +834,8 @@ class Max(core.Adapter):
                 raise RuntimeError("Нет доступных вариантов для согласования")
             self._record_draft_delivery(delivered_mids, approver, did, n)
             return
-        post, label = self._approval_text(post_footer.render(post, "max", preview))
+        post = post_footer.render(post, "max", preview)
+        label = self._approval_label()
         buttons = [[{"type": "callback", "text": label, "payload": payload}
                     for label, payload in row] for row in core.approval_rows(did, n)]
         saved_mid = await self._approval_delivery_mid(did, n, approver, -1) if resume else None
@@ -949,6 +941,18 @@ class Max(core.Adapter):
                     await self._strip_admin_button(previous)
             return {"message": {"body": {"mid": mid}}}
 
+    async def _retire_review_menus(self, uid, candidates, current, deleted):
+        for stale in candidates:
+            if stale == current or stale in deleted:
+                continue
+            deleted.add(stale)
+            if not await self._delete(stale, uid):
+                try:
+                    await self._edit_menu_message(stale, {"text": "Список открыт в другом сообщении.",
+                                                          "attachments": []}, None)
+                except Exception:
+                    log.warning("MAX не позволил убрать старый экран очереди", exc_info=True)
+
     async def _show_review_menu(self, uid, text, buttons, nav, silent, preflight):
         menu_key = f"review-inbox:{uid}"
         source = nav.get("review_source_menu")
@@ -965,6 +969,8 @@ class Max(core.Adapter):
                 try:
                     result = await self._edit_menu_message(mid, body, preflight)
                 except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code in (400, 403, 405):
+                        continue
                     if exc.response.status_code != 404:
                         raise
                     self._forget_deleted_ui(mid, uid)
@@ -973,7 +979,7 @@ class Max(core.Adapter):
                     deleted.add(mid)
                     continue
                 if isinstance(result, dict) and result.get("success") is False:
-                    raise RuntimeError("MAX не подтвердил обновление списка")
+                    continue
 
                 previous = self._ui(uid)
                 if from_menu and source == mid:
@@ -985,21 +991,13 @@ class Max(core.Adapter):
                 if old_button and old_button.get("mid") and old_button["mid"] not in candidates:
                     await self._strip_admin_button(old_button)
                 nav["sent_menu"] = True
-                for stale in candidates:
-                    if stale == mid or stale in deleted:
-                        continue
-                    deleted.add(stale)
-                    if not await self._delete(stale, uid):
-                        try:
-                            await self._edit_menu_message(stale, {"text": "Список открыт в другом сообщении.",
-                                                                  "attachments": []}, None)
-                        except Exception:
-                            log.warning("MAX не позволил убрать старый экран очереди", exc_info=True)
+                await self._retire_review_menus(uid, candidates, mid, deleted)
                 return {"message": {"body": {"mid": mid}}}
             response = await self._send_inner({"user_id": uid}, text, buttons=buttons, silent=silent, preflight=preflight)
             if mid := _mid(response):
                 self._ui_set(menu_key, menu=mid)
                 nav["sent_menu"] = True
+                await self._retire_review_menus(uid, candidates, mid, deleted)
             return response
 
     async def send_menu(self, user_id, text, rows, silent=False, preflight=None):
@@ -1145,6 +1143,7 @@ class Max(core.Adapter):
             kind = u.get("update_type")
             if kind == "bot_started":
                 uid = u["user"]["user_id"]
+                spaces.clear_review_confirmation(uid)
                 if spaces.in_management_only():
                     if core.is_global_admin(self, uid):
                         await self.send_notice_menu(uid, "Управление ботом", core.menu_for(self, uid))
@@ -1366,6 +1365,8 @@ class Max(core.Adapter):
         if not isinstance(payload, str):
             return  # payload не обязателен в официальной схеме Callback
         review_inbox = spaces.is_review_inbox(payload)
+        if payload.startswith("d:"):
+            spaces.clear_review_confirmation(uid)
         if not review_inbox and not payload.startswith(("m:compare", "m:models_")):
             comparison.picker_state().pop((self.name, str(uid)), None)
         expected_channels = None

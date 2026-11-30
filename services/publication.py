@@ -4,9 +4,9 @@ import os
 import time
 from contextvars import ContextVar
 
+import comparison
 import core
 import post_footer
-import spaces
 from tg import media_chat_id
 
 EXPECTED_CHANNELS: ContextVar[dict | None] = ContextVar("confirmed_channels", default=None)
@@ -257,11 +257,11 @@ async def _publish_inner(adapter: core.Adapter, user_id, did: int, attempt: int,
     footer = json.loads(d["footer"]) if d.get("footer") is not None else post_footer.config()
     post = d["post"]
     if not marks and not progress:
-        post = spaces.strip_review_workspace_heading(post)
+        post = comparison.strip_review_labels(post, d)
         if post != d["post"]:
             if not post.strip():
                 core._set(did, status="pending")
-                return False, "В черновике осталась только подпись пространства. Добавьте текст поста и подтвердите публикацию."
+                return False, "В черновике остались только служебные подписи. Добавьте текст поста и подтвердите публикацию."
             # Persist the text before the first send so both channels and retries use the same content.
             core._set(did, post=post)
     posts = {t.name: post_footer.render(post, t.name, footer) for t in targets}
