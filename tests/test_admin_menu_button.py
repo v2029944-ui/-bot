@@ -149,6 +149,20 @@ def test_admin_button_only_under_last_message():
     run(scenario())
 
 
+def test_participant_notification_removes_previous_admin_button():
+    async def scenario():
+        api = Api()
+        adapter = make(api)
+        await adapter.notify("1", "Администратор")
+        adapter.admins = []
+        await adapter.notify("1", core.SUBMISSION_HELP)
+        assert not buttons(api.messages["m1"])
+        assert not buttons(api.messages["m2"])
+        assert adapter._ui("1")["btn"] is None
+        await adapter.http.aclose()
+    run(scenario())
+
+
 def test_old_button_stripped_keeps_other_keyboard_and_media():
     async def scenario():
         api = Api()

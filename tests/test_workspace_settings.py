@@ -1,5 +1,6 @@
 import shutil
 import time
+from unittest.mock import AsyncMock
 
 import pytest
 from conftest import run
@@ -60,6 +61,12 @@ def create(ad, owner=11, maximum=-101, telegram=None):
     run(core.on_text(ad, "1", text))
     row = spaces.root().db.execute("SELECT * FROM workspaces WHERE owner=?", (str(owner),)).fetchone()
     return row
+
+
+def seed_service_only():
+    db = spaces.root().db
+    db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('root_management_only','1')")
+    db.commit()
 
 
 def test_review_card_names_original_workspace_and_links_to_common_inbox(runtime, monkeypatch):
@@ -155,13 +162,49 @@ def test_management_panel_has_global_tools_and_separates_workspace_actions(runti
     text, rows = run(core.on_menu(ad, "1", "m:admin"))
     assert text == "Управление ботом"
     assert {payload for line in rows for _, payload in line} == {
-        "m:spaces", "m:pending:all", "m:status", "m:inbox", "m:upd", "m:root_mode", "m:root_workspace", "m:common_rules",
+        "m:spaces", "m:pending:all", "m:common_rules", "m:service",
+    }
+    _, service = run(core.on_menu(ad, "1", "m:service"))
+    assert {payload for line in service for _, payload in line} == {"m:status", "m:inbox", "m:upd"}
+    _, card = run(core.on_menu(ad, "1", f"m:space:{child['id']}"))
+    assert {f"w:{child['id']}:m:{act}" for act in ("people", "post_settings", "notif")} <= {
+        payload for line in card for _, payload in line
     }
     with spaces.enter(spaces.get(child["id"])):
         text, rows = run(core.on_menu(core.ADAPTERS["max"], "1", "m:admin"))
         assert any(payload == "m:pending" for line in rows for _, payload in line)
         assert any(payload == "w:0:m:pending:all" for line in rows for _, payload in line)
         assert any(payload == "w:0:m:admin" for line in rows for _, payload in line)
+
+
+def test_max_navigation_opens_central_menu_and_keeps_team_actions_role_gated(runtime, monkeypatch):
+    ad, messages = runtime
+    sid = create(ad)["id"]
+    monkeypatch.setattr(max_.Max, "call", AsyncMock(return_value={}))
+    with spaces.enter(spaces.get(sid)):
+        core._add_person(core.ADAPTERS["max"], "77", "Сотрудник", "member")
+
+    def press(uid, payload):
+        run(ad.handle({"update_type": "message_callback", "callback": {
+            "user": {"user_id": uid}, "callback_id": "callback", "payload": f"w:{sid}:{payload}",
+        }}))
+        return messages[-1]
+
+    spaces.select_for_user("1", sid)
+    run(ad.handle({"update_type": "bot_started", "user": {"user_id": 1}}))
+    home = ("1", "Управление ботом", core.menu_for(ad, "1"))
+    assert messages[-1] == home
+    with spaces.enter(spaces.get(sid)):
+        core.WAITING_EDIT[("max", "1")] = (1, 1)
+    assert press(1, "m:admin") == home
+    with spaces.enter(spaces.get(sid)):
+        assert ("max", "1") not in core.WAITING_EDIT
+    assert "Люди" in press(1, "m:people")[1]
+    assert press(77, "m:admin") == ("77", "⛔ Меню доступно только администратору.", None)
+    for payload in ("m:people", "m:post_settings", "m:service"):
+        assert press(77, payload)[2] is None
+    run(ad.handle({"update_type": "bot_started", "user": {"user_id": 77}}))
+    assert messages[-1] == ("77", ad.HELLO, None)
 
 
 def test_disabled_rules_persist_and_do_not_affect_another_workspace(runtime):
@@ -187,7 +230,7 @@ def test_disabled_rules_persist_and_do_not_affect_another_workspace(runtime):
 def test_common_rules_apply_in_each_space_and_only_global_admin_changes_them(runtime):
     ad, _ = runtime
     first, second = create(ad)["id"], create(ad, 22, -102)["id"]
-    run(core.on_menu(ad, "1", "m:root_mode:enable"))
+    seed_service_only()
     text, rows = run(core.on_menu(ad, "1", "m:common_rules"))
     assert "Общие правила" in text
     add = next(payload for line in rows for _, payload in line if payload == "m:common_add")
@@ -218,7 +261,7 @@ def test_common_rules_apply_in_each_space_and_only_global_admin_changes_them(run
         assert "Общее правило для двух команд" not in core.build_system()
 
 
-def test_management_only_refuses_pending_root_work_then_blocks_new_root_material(runtime):
+def test_legacy_mode_buttons_keep_saved_state_and_service_space_stays_hidden(runtime):
     ad, messages = runtime
     child = create(ad)
     core._add_person(ad, "77", "Сотрудник", "member")
@@ -226,18 +269,17 @@ def test_management_only_refuses_pending_root_work_then_blocks_new_root_material
         core._add_person(core.ADAPTERS["max"], "77", "Сотрудник", "member")
     spaces.select_for_user("77", 0)
     assert spaces.for_user("77") == 0
-    root = spaces.root().db
-    root.execute("INSERT INTO drafts(status) VALUES('pending')")
-    root.commit()
     text, _ = run(core.on_menu(ad, "1", "m:root_mode:enable"))
-    assert "черновики" in text
-    root.execute("UPDATE drafts SET status='deleted'")
-    root.commit()
-    text, rows = run(core.on_menu(ad, "1", "m:root_mode:enable"))
-    assert "служебный режим включён" in text.lower()
+    assert text == "Управление ботом" and not spaces.management_only()
+    _, rows = run(core.on_menu(ad, "1", "m:root_workspace"))
+    assert any(payload == "w:0:m:people" for line in rows for _, payload in line)
+    assert any(payload == "m:space:0" and "№0" not in label for line in spaces.view()[1] for label, payload in line)
+    seed_service_only()
+    text, rows = run(core.on_menu(ad, "1", "m:root_mode:disable"))
+    assert text == "Управление ботом" and spaces.management_only()
     assert "m:root_workspace" not in {payload for line in rows for _, payload in line}
     assert "m:space:0" not in {payload for line in spaces.view()[1] for _, payload in line}
-    assert "служебный режим" in run(core.on_menu(ad, "1", "m:footer"))[0].lower()
+    assert "Команды и люди" in run(core.on_menu(ad, "1", "m:footer"))[0]
 
     post = {"sender": {"user_id": 1}, "_space": 0, "body": {
         "text": "Материал с описанием", "attachments": [{"type": "image"}],
@@ -246,10 +288,9 @@ def test_management_only_refuses_pending_root_work_then_blocks_new_root_material
     assert "рабочее пространство" in messages[-1][1].lower()
     assert spaces.for_user("11") == child["id"]
     assert spaces.for_user("77") == child["id"]
-    assert "попросите администратора" in run(core.on_menu(ad, "77", "m:root_mode:disable"))[0]
+    assert run(core.on_menu(ad, "77", "m:root_mode:disable")) == (core.SUBMISSION_HELP, None)
     assert spaces.management_only()
     assert create(ad, 22, -100)["max_channel"] == "-100"
-    assert "занята" in run(core.on_menu(ad, "1", "m:root_mode:disable"))[0]
 
 
 def test_max_admin_receives_member_drafts_and_publishes_to_each_spaces_groups(runtime, monkeypatch, llm, png):
@@ -404,9 +445,9 @@ def test_global_admin_can_open_archive_and_restore_workspace(runtime, monkeypatc
             return messages[-1][1:]
 
         _, rows = await press(1, f"w:0:m:space:{sid}")
-        open_menu = next(payload for line in rows for _, payload in line if payload == f"w:{sid}:m:admin")
-        _, rows = await press(1, open_menu)
-        assert any(payload == "m:pending" for line in rows for _, payload in line)
+        open_people = next(payload for line in rows for _, payload in line if payload == f"w:{sid}:m:people")
+        message, _ = await press(1, open_people)
+        assert "Люди" in message
         assert spaces.for_user("1") == sid
         message, _ = await press(11, f"w:{sid}:m:space_archive:{sid}")
         assert "главный администратор" in message
@@ -421,7 +462,7 @@ def test_global_admin_can_open_archive_and_restore_workspace(runtime, monkeypatc
         space.db.commit()
         assert "перемещено в архив" in (await archive())[0]
         assert spaces.settings_record(sid) is None and sid not in spaces.OPEN
-        assert "недоступно" in (await press(1, open_menu))[0]
+        assert "недоступно" in (await press(1, open_people))[0]
         assert spaces.for_user("11") == 0
         material = {"update_type": "message_created", "message": {"sender": {"user_id": 33},
                     "body": {"attachments": [{"type": "image"}]}}}
@@ -792,7 +833,7 @@ def test_restart_in_management_mode_with_only_a_child_telegram_group(runtime, mo
     ad, _ = runtime
     monkeypatch.setenv("TG_TOKEN", "123456:ABCDEF")
     child = create(ad, telegram="-201")
-    assert "служебный режим включён" in run(core.on_menu(ad, "1", "m:root_mode:enable"))[0].lower()
+    seed_service_only()
     target = sqlite3.connect(tmp_path / "drafts.db")
     spaces.root().db.backup(target)
     target.close()
@@ -921,9 +962,7 @@ def test_status_aggregates_active_spaces_and_scopes_workspace_view(runtime, llm,
         assert "последний пост написан" in own and "ОШИБКА ВТОРОЙ КОМАНДЫ" not in own
         assert "На согласовании: 1" in own and "опубликовано за неделю: 1" in own
     if not service_only:
-        _, rows = run(core.on_menu(ad, "1", "m:root_workspace"))
-        status = next(payload for row in rows for label, payload in row if label == "📊 Статус")
-        work_zero, _ = run(core.on_menu(ad, "1", status))
+        work_zero, _ = run(core.on_menu(ad, "1", "m:status:workspace"))
         assert "На согласовании: 1" in work_zero and "опубликовано за неделю: 1" in work_zero
     assert not llm.calls
 

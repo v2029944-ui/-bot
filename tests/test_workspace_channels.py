@@ -71,7 +71,8 @@ def test_stale_or_unauthorized_channel_checks_make_no_requests(runtime, monkeypa
             text, _ = run(core.on_menu(space.memory["ADAPTERS"]["max"], "1", f"m:space_check:{sid}"))
         assert "главный" in text
     elif case == "disabled_root":
-        run(core.on_menu(adapter, "1", "m:root_mode:enable"))
+        core.db.execute("INSERT INTO settings(key,value) VALUES('root_management_only','1')")
+        core.db.commit()
         text, _ = run(core.on_menu(adapter, "1", "m:space_check:0"))
         assert "служебном режиме" in text
     else:

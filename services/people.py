@@ -164,14 +164,10 @@ def menu_for(adapter: core.Adapter, uid) -> list:
     if not core.is_admin(adapter, uid):
         return []
     if spaces.INSTALLED and core.is_global_admin(adapter, uid):
-        rows = [[("🏢 Рабочие пространства", "m:spaces")],
-                [(REVIEW_ALL_BUTTON, "m:pending:all")],
+        return [[(REVIEW_ALL_BUTTON, "m:pending:all")],
+                [("👥 Команды и люди", "m:spaces")],
                 [("📝 Общие правила", "m:common_rules")],
-                [("📊 Общий статус", "m:status"), ("📥 Общая очередь", "m:inbox")],
-                [("🔄 Обновить", "m:upd"), ("⚙️ Режим №0", "m:root_mode")]]
-        if not spaces.management_only():
-            rows.append([("📂 Рабочее меню №0", "m:root_workspace")])
-        return rows
+                [("🛠 Обслуживание", "m:service")]]
     return workspace_menu(adapter, uid)
 
 
@@ -287,7 +283,7 @@ async def people_menu(adapter: core.Adapter, act: str, parts: list[str], uid: st
             return "Неизвестная роль.", None
         core._add_person(adapter, uid, r["name"], role)
         try:  # единственное сообщение незнакомцу: доступ открыт
-            await adapter.send_menu(uid, core.ACCESS_WELCOME[role], [[("Открыть меню", "m:menu")]])
+            await adapter.notify(uid, core.ACCESS_WELCOME[role])
         except Exception:
             core.log.warning("не удалось сообщить %s о доступе", uid, exc_info=True)
         return f"✅ {who} добавлен: {core.ROLE_NAME[role]}.", None
@@ -324,7 +320,11 @@ async def people_menu(adapter: core.Adapter, act: str, parts: list[str], uid: st
                     [[("Да, сменить", _people_confirmation(adapter, actor, f"m:proleok:{role}:{uid}", p)), ("Отмена", f"m:pset:{uid}")]])
         core._add_person(adapter, uid, p["name"], role)
         try:
-            await adapter.send_menu(uid, f"Ваша роль изменена: {core.ROLE_NAME[role]}.", [[("Открыть меню", "m:menu")]])
+            message = f"Ваша роль изменена: {core.ROLE_NAME[role]}."
+            if role == "member":
+                message += "\n" + core.SUBMISSION_HELP
+            buttons = [[("⚙️ Меню админа", "m:admin")]] if core.is_admin(adapter, uid) else None
+            await adapter.send_menu(uid, message, buttons)
         except Exception:
             core.log.warning("не удалось сообщить %s о новой роли", uid, exc_info=True)
         return f"✅ {who}: теперь {core.ROLE_NAME[role]}.", [[("← К списку", "m:people")]]

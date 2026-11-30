@@ -590,10 +590,11 @@ class Max(core.Adapter):
                 dialog_state.PendingMap(core.db, "confirmation_channels")[key] = {
                     p: publication.CLOSURE_SNAPSHOT.get() if p.startswith("d:pubcloseyes:") else channels for p in issued}
         buttons = [list(row) for row in base_buttons]
-        if with_admin and not any(b.get("payload") == "m:admin" for row in buttons for b in row):
+        if with_admin and not any(spaces.payload(b) == "m:admin" for row in buttons for b in row):
             # Кнопка стоит только под последним сообщением: при отправке нового она убирается из прежнего.
             # Не меняем переданную клавиатуру: она может использоваться для других получателей.
-            buttons.append([{"type": "callback", "text": "⚙️ Меню админа", "payload": "m:admin"}])
+            menu_payload = "w:0:m:admin" if spaces.global_admin(target["user_id"]) else "m:admin"
+            buttons.append([{"type": "callback", "text": "⚙️ Меню админа", "payload": menu_payload}])
         attachments = []
         upload_items = media or ([{"type": "video", "path": video}] if video else [{"type": "image", "path": photo}] if photo else [])
         try:
@@ -649,11 +650,17 @@ class Max(core.Adapter):
                     if current and current["status"] == "pending" and current["attempts"] == int(parts[3]):
                         core.db.execute("INSERT OR REPLACE INTO max_button_cache VALUES(?,?)", (mid, json.dumps(attachments, ensure_ascii=False)))
                     core.db.commit()
-        if with_admin:
+        if admin_menu and "user_id" in target:
             uid = target["user_id"]
-            prev, mid = self._ui(uid)["btn"], _mid(resp)
-            self._ui_set(uid, btn={"mid": mid} if mid else prev)
-            if prev and prev.get("mid") and prev["mid"] != mid:
+            prev = self._ui(uid)["btn"]
+            current = prev
+            if not with_admin:
+                current = None
+            elif mid:
+                current = {"mid": mid}
+            if current != prev:
+                self._ui_set(uid, btn=current)
+            if prev and prev.get("mid") and (not current or prev["mid"] != current["mid"]):
                 await self._strip_admin_button(prev)
         if admin_menu and mid and "user_id" in target:
             uid = str(target["user_id"])
@@ -972,10 +979,11 @@ class Max(core.Adapter):
                 if await self._stranger(uid, u["user"].get("name") or u["user"].get("first_name"),
                                         u["user"].get("username")):
                     return
-                if not core.quiet(self, uid):
-                    await self.notify(uid, self.HELLO)
                 if core.is_admin(self, uid):
-                    await self.send_menu(uid, "Меню участника:", core.menu_for(self, uid))
+                    title = "Управление ботом" if spaces.INSTALLED and core.is_global_admin(self, uid) else "Меню администратора"
+                    await self.send_menu(uid, title, core.menu_for(self, uid))
+                elif not core.quiet(self, uid):
+                    await self.notify(uid, self.HELLO)
             elif kind == "message_created":
                 await self.on_message(u["message"])
             elif kind == "message_callback":

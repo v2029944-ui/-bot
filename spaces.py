@@ -182,51 +182,6 @@ def in_management_only():
     return not active_id() and management_only()
 
 
-def management_mode_menu(adapter, uid, parts):
-    import core
-
-    if not INSTALLED or active_id() or not core.is_global_admin(adapter, uid):
-        return "⛔ Режим меняет главный администратор в управлении ботом.", None
-    enabled = management_only()
-    if len(parts) == 2:
-        action = "disable" if enabled else "enable"
-        label = "Вернуть рабочее меню №0" if enabled else "Включить служебный режим"
-        text = ("Служебный режим включён. Приём материалов и публикации доступны в рабочих пространствах."
-                if enabled else "В служебном режиме №0 используется для управления ботом. "
-                "Приём материалов и публикации в №0 отключатся. Данные сохранятся.")
-        return text, [[(label, f"m:root_mode:{action}")], [("← Управление ботом", "m:admin")]]
-    if len(parts) != 3 or parts[2] not in ("enable", "disable"):
-        return "Режим не найден.", None
-    requested = parts[2] == "enable"
-    if requested == enabled:
-        return "Этот режим уже установлен.", core.menu_for(adapter, uid)
-    if update_in_progress():
-        return "Обновление ещё проверяется. Повторите действие позже.", None
-    db = root().db
-    if requested:
-        unfinished = db.execute("SELECT 1 FROM drafts WHERE status='pending' LIMIT 1").fetchone()
-        failed = db.execute("SELECT 1 FROM max_inbox WHERE space_id=0 AND state='failed' LIMIT 1").fetchone()
-        if unfinished or failed or settings_busy(root_context()):
-            return "Перед включением служебного режима разберите черновики и очередь материалов №0.", None
-        db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('root_management_only','1')")
-        text = "Служебный режим включён. Выберите рабочее пространство для материалов и публикаций."
-    else:
-        if not str(adapter.channel or "").strip():
-            return "Для возврата рабочего меню №0 сначала задайте MAX_CHANNEL и пересоздайте контейнер.", None
-        telegram = root().adapters.get("tg")
-        conflict = db.execute(
-            "SELECT id FROM workspaces WHERE max_channel=? OR LOWER(tg_channel)=? LIMIT 1",
-            (str(adapter.channel), str(telegram.channel).lower() if telegram else None),
-        ).fetchone()
-        if conflict:
-            return f"Группа для №0 занята пространством №{conflict['id']}. Сначала измените его группу.", None
-        db.execute("DELETE FROM settings WHERE key='root_management_only'")
-        text = "Рабочее меню №0 снова доступно."
-    db.commit()
-    clear_workspace_confirmations(0)
-    return text, core.menu_for(adapter, uid)
-
-
 def _get(sid):
     if not sid:
         return None
@@ -411,6 +366,19 @@ def notification_target(adapter, uid):
         yield adapter
 
 
+def clear_menu_input(uid):
+    import core
+    key = ("max", uid)
+    for memory in [root().memories, *(s.memory for s in OPEN.values())]:
+        for name in ("WAITING", "WAITING_EDIT", "WAITING_REJECT", "footer_waiting"):
+            memory[name].pop(key, None)
+    getattr(core.WAITING_RULE, "root", core.WAITING_RULE).discard(key)
+    for space in OPEN.values():
+        space.waiting_rule.discard(key)
+    WAITING_MEMBER.difference_update({k for k in WAITING_MEMBER if k[1] == uid})
+    clear_root_workspace_input(uid)
+
+
 def stamp(update):
     if not INSTALLED or update.get("update_type") != "message_created":
         return update
@@ -421,26 +389,16 @@ def stamp(update):
     text = (body.get("text") or "").strip()
     uid = str((message.get("sender") or {}).get("user_id"))
     if text in ("/menu", "/myspace", "/admin") and (global_admin(uid) or root().owner == uid or root().db.execute("SELECT 1 FROM workspaces WHERE owner=?", (uid,)).fetchone()):
-        import core
-        key = ("max", uid)
-        for memory in [root().memories, *(s.memory for s in OPEN.values())]:
-            for name in ("WAITING", "WAITING_EDIT", "WAITING_REJECT", "footer_waiting"):
-                memory[name].pop(key, None)
-        getattr(core.WAITING_RULE, "root", core.WAITING_RULE).discard(key)
-        for space in OPEN.values():
-            space.waiting_rule.discard(key)
-        WAITING_MEMBER.difference_update({k for k in WAITING_MEMBER if k[1] == uid})
-        clear_root_workspace_input(uid)
+        clear_menu_input(uid)
     continuing = bool(text) and not body.get("attachments") and (not text.startswith("/") or text == "/cancel")
     message = {**message, "_space": for_user((message.get("sender") or {}).get("user_id"), continue_input=continuing)}
     if not message["_space"] and archived_selection(uid) and any(
             a.get("type") in ("image", "video") for a in body.get("attachments") or []):
         message["_workspace_selection_required"] = True
-    if (message.get("body") or {}).get("text", "").strip() == "/admin" and global_admin((message.get("sender") or {}).get("user_id")):
+    if text in ("/admin", "/menu", "/myspace") and global_admin(uid):
         message["_space"] = 0
         select_for_user(uid, 0)
-    uid = str((message.get("sender") or {}).get("user_id"))
-    if (message.get("body") or {}).get("text", "").strip() == "/myspace":
+    elif text == "/myspace":
         owner = root().db.execute("SELECT id FROM workspaces WHERE owner=?", (uid,)).fetchone()
         if owner:
             message["_space"] = owner["id"]
@@ -475,7 +433,8 @@ async def route_update(adapter, update):
             return True
         return await route_message(adapter, message, None)
     if kind == "bot_started":
-        sid = for_user(update["user"]["user_id"])
+        uid = update["user"]["user_id"]
+        sid = 0 if global_admin(uid) else for_user(uid)
     elif kind == "message_callback":
         cb = update["callback"]
         payload = cb.get("payload") or ""
@@ -484,9 +443,12 @@ async def route_update(adapter, update):
             _, number, payload = payload.split(":", 2)
             sid = int(number)
             update = {**update, "callback": {**cb, "payload": payload}}
+        uid = str(cb["user"]["user_id"])
+        if payload in ("m:admin", "m:menu") and global_admin(uid):
+            clear_menu_input(uid)
+            sid = 0
         if sid == 0:
             import core
-            uid = str(cb["user"]["user_id"])
             home = for_user(uid)
             if home and not core.is_member(adapter, uid):
                 space = get(home)
@@ -676,11 +638,15 @@ def settings_card(sid):
     buttons = [[("✏️ Изменить настройки", f"m:space_fields:{sid}")]]
     if sid or not management_only():
         buttons.append([("Проверить каналы", f"m:space_check:{sid}")])
+    if (sid and row["state"] == "ready") or (not sid and not management_only()):
+        buttons.extend([
+            [("👥 Люди", f"w:{sid}:m:people"), ("⚙️ Настройки постов", f"w:{sid}:m:post_settings")],
+            [("🔔 Уведомления", f"w:{sid}:m:notif")],
+        ])
     if sid and row["state"] == "ready":
-        buttons.append([("📂 Открыть меню пространства", f"w:{sid}:m:admin")])
         buttons.append([("🗃 Архивировать пространство", f"m:space_archive:{sid}")])
-    buttons.append([("← Пространства", "m:spaces")])
-    return (f"Пространство №{sid}: {row['name']}\nВладелец MAX: {row['owner']}\n"
+    buttons.append([("← Команды и люди", "m:spaces")])
+    return (f"Пространство: {row['name']}\nВладелец MAX: {row['owner']}\n"
             f"Группа MAX: {row['max_channel']}\nГруппа Telegram: {row['tg_channel'] or 'не подключена'}", buttons)
 
 
@@ -1054,25 +1020,23 @@ def view(page=0, archived=False):
     if nav:
         buttons.append(nav)
     if archived:
-        buttons.append([("← Пространства", "m:spaces")])
+        buttons.append([("← Команды и люди", "m:spaces")])
     else:
         buttons.extend([[("➕ Создать пространство", "m:space_add")], [("🗃 Архив пространств", "m:spaces_archive")]])
     return "\n".join(lines), buttons
 
 
 def workspace_rows(rows):
-    lines = ["Рабочие пространства:"]
     buttons = []
     for row in rows:
-        lines.append(f"{row['id']} · {row['name']} [{row['state']}] · владелец {row['owner']}\n"
-                     f"MAX: {row['max_channel']} · Telegram: {row['tg_channel'] or 'не подключена'}")
-        buttons.append([(f"⚙ {row['name'][:40]}", f"m:space:{row['id']}")])
+        label = row["name"][:40]
+        if row["state"] != "ready":
+            label += " · требует настройки"
+        buttons.append([(f"⚙ {label}", f"m:space:{row['id']}")])
     if not management_only():
         primary = settings_record(0)
-        source = "настройки в базе" if configured_root(root().db) else "пока из .env"
-        lines.append(f"\nРабочее меню №0 · {primary['name']} ({source})")
-        buttons.append([("⚙ Настройки публикации №0", "m:space:0")])
-    return lines, buttons
+        buttons.append([(f"⚙ {primary['name'][:40]}", "m:space:0")])
+    return ["Команды и люди" if buttons else "Команды ещё не созданы."], buttons
 
 
 async def create_input(adapter, uid, text):
@@ -1149,7 +1113,7 @@ async def member_input(adapter, uid, text):
     await adapter.send_menu(uid, "Человек добавлен в это пространство.", core.menu_for(adapter, uid))
     try:
         name = CURRENT.get().name if CURRENT.get() else root().name if INSTALLED else "Основное"
-        await adapter.send_menu(parts[0], f"Вы добавлены в пространство «{name}». Отправьте материал с подписью.", [[("Открыть меню", "m:menu")]])
+        await adapter.notify(parts[0], f"Вы добавлены в пространство «{name}». Отправьте материал с подписью.")
     except Exception:
         await adapter.notify(uid, "Приветствие не доставлено. Попросите человека открыть чат с ботом.")
     return True
