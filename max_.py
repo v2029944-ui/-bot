@@ -770,24 +770,18 @@ class Max(core.Adapter):
 
     @staticmethod
     def _approval_text(post, model=None):
-        headings = []
-        if spaces.INSTALLED:
-            space = spaces.CURRENT.get()
-            name = space.name if space else spaces.root().name
-            headings.append(f"Пространство: {' '.join(name.split())[:80]} (№{spaces.active_id()})")
-        if model is not None:
-            headings.append(f"Модель: {model}")
-        if not headings:
-            return post, ""
-        header = "\n".join(headings) + "\n\n"
+        workspace = spaces.review_workspace_heading()
+        if model is None:
+            return post, workspace
+        model_label = f"Модель: {model}"
+        header = model_label + "\n\n"
         plain = post.plain if isinstance(post, post_footer.LinkedPost) else post
         formatted = html.escape(header) + post if isinstance(post, post_footer.LinkedPost) else header + post
         if len(formatted.encode("utf-16-le")) // 2 <= 4000:
             if isinstance(post, post_footer.LinkedPost):
                 formatted = post_footer.LinkedPost(formatted, header + plain)
-            return formatted, ""
-        # The reviewer must see the entire post, including its links.
-        return post, " · ".join(headings)[:128]
+            return formatted, workspace
+        return post, " · ".join(label for label in (workspace, model_label) if label)[:128]
 
     async def send_for_approval(self, approver, did, photo, post, silent=False, video=None, media=None, resume=False):
         def require_access():
@@ -801,6 +795,9 @@ class Max(core.Adapter):
         d = require_access()
         n = d["attempts"]
         settings = post_footer.for_draft(did)
+        unpublished = not core._parse_marks(d.get("published_to")) and d.get("publish_progress") in (None, "", "{}")
+        if unpublished:
+            post = spaces.strip_review_workspace_heading(post)
         preview = dict(settings)
         if not preview.get("max"):
             preview["max"] = preview.get("tg", "")
@@ -830,7 +827,8 @@ class Max(core.Adapter):
                     delivered_mids.append(saved_mid)
                     delivered += 1
                     continue
-                content, label = self._approval_text(post_footer.render(option["post"], "max", preview), option["model"])
+                option_post = spaces.strip_review_workspace_heading(option["post"]) if unpublished else option["post"]
+                content, label = self._approval_text(post_footer.render(option_post, "max", preview), option["model"])
                 rows = [[{"type": "callback", "text": "✅ Выбрать этот вариант", "payload": f"d:choose_{index}:{did}:{n}"}],
                         [{"type": "callback", "text": "🔁 Заново", "payload": f"d:redo:{did}:{n}"}],
                         [{"type": "callback", "text": "❌ Отклонить материал", "payload": f"d:del:{did}:{n}"}]]

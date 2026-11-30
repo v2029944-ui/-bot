@@ -96,9 +96,48 @@ def test_review_card_names_original_workspace_and_links_to_common_inbox(runtime,
         assert "Механика & сервис <1>" in heading
     target, text, buttons = sent[0]
     assert target == {"user_id": "1"}
-    assert "Пространство: Механика &amp; сервис &lt;1&gt;" in text
+    assert "Пространство:" not in text
+    assert any(button["text"] == f"Пространство: Механика & сервис <1> (№{sid})" and button["payload"] == "d:source:1:1"
+               for row in buttons for button in row)
     assert '<a href="https://example.test">ссылка</a>' in text
     assert any(button["payload"] == "w:0:m:pending:all" for row in buttons for button in row)
+
+
+
+@pytest.mark.parametrize("case", ["copied", "legacy", "partial", "ordinary"])
+def test_review_workspace_heading_does_not_reach_new_publications(runtime, monkeypatch, case):
+    ad, _ = runtime
+    monkeypatch.setenv("TG_TOKEN", "123456:ABCDEF")
+    space = spaces.get(create(ad, telegram="-201")["id"])
+    sent = []
+
+    async def publish(adapter, photo, post, **kwargs):
+        sent.append((adapter.name, post))
+
+    monkeypatch.setattr(max_.Max, "publish", publish)
+    monkeypatch.setattr(tg.Telegram, "publish", publish)
+    monkeypatch.setattr(max_.Max, "send_for_approval", AsyncMock())
+
+    text = "Заменили уплотнение и проверили агрегат."
+    old_heading = f"Пространство: Старое название (№{space.id})"
+    marked = f"{old_heading}\n\n{text}"
+    ordinary = f"Пространство: мастерская после ремонта\n\n{text}"
+    stored = {"copied": "Первый вариант", "legacy": marked, "partial": marked, "ordinary": ordinary}[case]
+    with spaces.enter(space):
+        core.db.execute("INSERT INTO drafts(id,platform,status,post,created,published_to) VALUES(1,'max','pending',?,?,?)",
+                        (stored, time.time(), "max" if case == "partial" else ""))
+        core.db.commit()
+        adapter = core.ADAPTERS["max"]
+        if case == "copied":
+            heading = spaces.review_workspace_heading()
+            _, report = run(core._apply_edit(adapter, "1", 1, 1, f"{heading}\n\n{text}"))
+            assert "заменил черновик" in report and core.get(1)["post"] == text
+        attempt = core.get(1)["attempts"]
+        assert run(core.on_action(adapter, "1", "okyes", 1, attempt))[0]
+
+    expected = {"copied": text, "legacy": text, "partial": marked, "ordinary": ordinary}[case]
+    targets = ["tg"] if case == "partial" else ["max", "tg"]
+    assert sent == [(target, expected) for target in targets]
 
 
 def test_opening_post_does_not_change_selected_space(runtime, monkeypatch):
