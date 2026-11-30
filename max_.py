@@ -358,26 +358,38 @@ class Max(core.Adapter):
             self._queue_ui_cleanup("strip_draft" if draft_buttons else "strip_admin", prev["mid"])
         return ok
 
-    async def _edit_buttons(self, prev, draft_buttons=False, replacement=None, use_cache=True):
+    async def _edit_buttons(self, prev, draft_buttons=False, replacement=None, use_cache=True, *, participant_uid=None):
         """Убирает «Меню админа» из старого сообщения: правим клавиатуру, текст и вложения оставляем как были.
         По документации MAX вложения при правке заменяются целиком, поэтому передаём их заново (те же токены)."""
-        cached = core.db.execute("SELECT attachments FROM max_button_cache WHERE mid=?", (prev["mid"],)).fetchone() if use_cache else None
+        cached = (core.db.execute("SELECT attachments FROM max_button_cache WHERE mid=?", (prev["mid"],)).fetchone()
+                  if use_cache and participant_uid is None else None)
         try:
             if cached:
                 body = {"attachments": json.loads(cached[0]), "markup": True}
             else:
                 message = await self.call("GET", "/messages/" + quote(str(prev["mid"]), safe=""))
                 body = message["body"]
+                if participant_uid is not None:
+                    recipient = message.get("recipient") or {}
+                    if (recipient.get("chat_type") != "dialog" or str(recipient.get("user_id")) != str(participant_uid)
+                            or body.get("mid") != prev["mid"]):
+                        return True  # verified cleanup is limited to this participant's private message
             atts = []
             admin_rows = []
+            removed = False
             for att in body.get("attachments") or []:
                 kind, payload = att["type"], att["payload"]
                 if kind == "inline_keyboard":
                     if replacement is not None:
                         admin_rows += [[b for b in row if spaces.payload(b) == "m:admin"] for row in payload["buttons"]]
                         continue
-                    rows = [[b for b in row if (not spaces.payload(b).startswith("d:") if draft_buttons
-                                               else spaces.payload(b) != "m:admin")] for row in payload["buttons"]]
+                    if participant_uid is not None:
+                        rows = [[b for b in row if b.get("type") != "callback" or spaces.is_team_choice(spaces.payload(b))]
+                                for row in payload["buttons"]]
+                        removed = removed or rows != payload["buttons"]
+                    else:
+                        rows = [[b for b in row if (not spaces.payload(b).startswith("d:") if draft_buttons
+                                                   else spaces.payload(b) != "m:admin")] for row in payload["buttons"]]
                     rows = [row for row in rows if row]
                     if rows:
                         atts.append({"type": kind, "payload": {"buttons": rows}})
@@ -385,6 +397,8 @@ class Max(core.Adapter):
                     atts.append({"type": kind, "payload": {"token": payload["token"]}})
                 else:
                     return  # неизвестное вложение не удаляем при замене клавиатуры
+            if participant_uid is not None and not removed:
+                return True
             if replacement is not None:
                 rows = spaces.namespace(replacement, getattr(self, "workspace_id", None)) + [row for row in admin_rows if row]
                 if rows:
@@ -411,6 +425,13 @@ class Max(core.Adapter):
                 core.db.commit()
                 return await self._edit_buttons(prev, draft_buttons, replacement, use_cache=False)
             log.warning("не удалось убрать кнопку меню из сообщения %s", prev.get("mid"), exc_info=True)
+
+    async def _strip_participant_menu(self, mid, uid):
+        if core.is_admin(self, uid):
+            return True
+        lock = self._send_locks.setdefault("message:" + str(mid), asyncio.Lock())
+        async with lock:
+            return await self._edit_buttons({"mid": mid}, participant_uid=uid)
 
     def _queue_terminal_review_cleanup(self):
         now = time.time()
@@ -513,6 +534,11 @@ class Max(core.Adapter):
                 elif op == "strip_review" and not ok and attempts >= REVIEW_CLEANUP_ATTEMPTS:
                     log.warning("MAX не позволил убрать кнопки завершённой карточки %s", mid)
                     ok = True  # terminal callbacks already reject further draft actions
+            elif op == "strip_participant":
+                ok = await self._strip_participant_menu(mid, uid)
+                if not ok and attempts >= REVIEW_CLEANUP_ATTEMPTS:
+                    log.warning("MAX не позволил убрать старое меню участника %s", mid)
+                    ok = True
             elif op in ("strip_admin", "strip_draft"):
                 if op == "strip_draft" and core.db.execute("""SELECT 1 FROM max_draft_recipient r
                         JOIN max_draft_ui u ON u.mid=r.mid JOIN drafts d ON d.id=u.did WHERE r.mid=?""", (mid,)).fetchone():
@@ -1207,10 +1233,21 @@ class Max(core.Adapter):
                             json={"notification": "Работаю…"}, _rate_key=f"user:{uid}")
         except Exception:  # ответ на нажатие не критичен (например, он устарел)
             log.warning("callback answer failed", exc_info=True)
-    async def on_callback(self, cb: dict):
+    async def reject_participant_callback(self, cb):
         uid = cb["user"]["user_id"]
         await self.answer_callback(cb)
+        mid = ((cb.get("message") or {}).get("body") or {}).get("mid")
+        if mid and not await self._strip_participant_menu(mid, uid):
+            self._queue_ui_cleanup("strip_participant", mid, uid)
+        await self.notify(uid, "⛔ Меню доступно только администратору. " + core.SUBMISSION_HELP)
+
+    async def on_callback(self, cb: dict):
+        uid = cb["user"]["user_id"]
         payload = cb.get("payload")
+        if isinstance(payload, str) and payload and not core.is_admin(self, uid):
+            await self.reject_participant_callback(cb)
+            return
+        await self.answer_callback(cb)
         if not isinstance(payload, str):
             return  # payload не обязателен в официальной схеме Callback
         review_inbox = spaces.is_review_inbox(payload)

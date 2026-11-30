@@ -146,3 +146,57 @@ def test_global_status_and_material_errors_identify_the_scope(runtime, monkeypat
     for space in (first, second):
         assert space.name in text
         assert any(space.name in label and payload == f"m:inretry:test-{space.id}" for row in rows for label, payload in row)
+
+
+def test_old_sender_callback_retires_private_keyboard_without_opening_menu(runtime, monkeypatch):
+    import httpx
+
+    from services.menus import input_rows
+
+    ad, _ = runtime
+    space = spaces.get(create(ad)["id"])
+    own = space.memory["ADAPTERS"]["max"]
+    core.db.execute("DELETE FROM max_ui")
+    core.db.commit()
+    with spaces.enter(space):
+        core._add_person(own, "77", "Бывший администратор", "adm")
+        core.WAITING_RULE.add(("max", "77"))
+        old_cancel = input_rows(own, "77")[0][0][1]
+        core._add_person(own, "77", "Участник", "member")
+        assert core.input_rows(own, "77") is None
+    spaces.select_for_user("77", space.id)
+
+    class PrivateApi(Api):
+        async def handler(self, request):
+            if request.method == "GET" and request.url.path.startswith("/messages/"):
+                mid = request.url.path.rsplit("/", 1)[-1]
+                body = self.messages[mid]
+                recipient = {"chat_type": "dialog", "user_id": 77} if mid != "group" else {"chat_type": "chat"}
+                return httpx.Response(200, json={"body": {"mid": mid, **body}, "recipient": recipient})
+            return await super().handler(request)
+
+    api = PrivateApi()
+    connect(monkeypatch, api, [ad, own])
+    old_buttons = [
+        [{"type": "callback", "text": "Правила", "payload": "w:0:m:rules"}],
+        [{"type": "callback", "text": "Отмена", "payload": f"w:{space.id}:{old_cancel}"}],
+        [{"type": "callback", "text": "Выбрать команду", "payload": "w:0:m:team_choices:0"}],
+    ]
+    for mid in ("old", "group"):
+        api.messages[mid] = {"text": "Старые кнопки", "attachments": [
+            {"type": "image", "payload": {"token": "test-photo"}},
+            {"type": "inline_keyboard", "payload": {"buttons": old_buttons}},
+        ]}
+    for payload, mid in (("w:0:m:rules", "old"), (f"w:{space.id}:{old_cancel}", "old"),
+                         (f"w:{space.id}:d:show:9:1", "group")):
+        run(ad.handle(callback(77, payload, mid)))
+        response = api.of("POST")[-1][3]
+        assert core.SUBMISSION_HELP in response["text"] and not buttons(response)
+    edits = api.of("PUT")
+    assert [entry[2]["message_id"] for entry in edits] == ["old"]
+    assert [button["payload"] for button in buttons(edits[0][3])] == ["w:0:m:team_choices:0"]
+    assert edits[0][3]["attachments"][0]["payload"]["token"] == "test-photo"
+    assert spaces.for_user("77") == space.id
+    with spaces.enter(space):
+        assert run(core.on_menu(own, "77", old_cancel)) == (core.SUBMISSION_HELP, None)
+        assert not run(core.on_text(own, "77", "Подпись к материалу"))

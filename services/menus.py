@@ -46,6 +46,8 @@ def input_snapshot(adapter, uid):
 
 
 def input_rows(adapter, uid, renew=True):
+    if not core.is_admin(adapter, uid):
+        return None
     import json
     import secrets
     snapshot = input_snapshot(adapter, uid)
@@ -64,6 +66,8 @@ def input_rows(adapter, uid, renew=True):
 
 
 def cancel_input(adapter, uid, payload):
+    if not core.is_admin(adapter, uid):
+        return core.SUBMISSION_HELP, None
     import json
     key = (adapter.name, str(uid))
     saved = dialog_state.PendingMap(core.db, "input_cancel").get(key)
@@ -521,6 +525,8 @@ async def on_text(adapter: core.Adapter, user_id, text: str) -> bool:
         message, rows = await core.on_menu(adapter, uid, action)
         await adapter.send_menu(uid, message, rows)
         return True
+    if not core.is_admin(adapter, uid):
+        return False
     key = (adapter.name, uid)
     if core.WAITING_RULE.get(key) == "common":
         if not core.is_global_admin(adapter, uid):
