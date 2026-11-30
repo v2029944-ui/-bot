@@ -11,6 +11,8 @@ import ops
 import spaces
 import tg
 
+MAX_SEND_MENU = max_.Max.send_menu
+
 
 @pytest.fixture
 def runtime(monkeypatch):
@@ -60,6 +62,87 @@ def create(ad, owner=11, maximum=-101, telegram=None):
     return row
 
 
+def test_review_card_names_original_workspace_and_links_to_common_inbox(runtime, monkeypatch):
+    ad, _ = runtime
+    sid = create(ad)["id"]
+    space = spaces.get(sid)
+    space.name = "Механика & сервис <1>"
+    sent = []
+
+    async def send(adapter, target, post, photo, buttons, **kwargs):
+        sent.append((target, post, buttons))
+        return {"message": {"body": {"mid": "preview"}}}
+
+    monkeypatch.setattr(max_.Max, "_send", send)
+    with spaces.enter(space):
+        core.db.execute(
+            """INSERT INTO drafts(id,platform,status,post,created,footer)
+               VALUES(1,'max','pending','Тест {bot}',?,?)""",
+            (time.time(), '{"enabled":true,"marker":"{bot}","text":"ссылка","max":"https://example.test"}'),
+        )
+        core.db.commit()
+        adapter = core.ADAPTERS["max"]
+        run(adapter.send_for_approval("1", 1, "", "Тест {bot}"))
+        long_post = core.post_footer.LinkedPost("x" * 3940 + '<a href="https://example.test">ссылка</a>', "x" * 3940 + "ссылка")
+        shown, heading = adapter._approval_text(long_post)
+        assert shown is long_post
+        assert "Механика & сервис <1>" in heading
+    target, text, buttons = sent[0]
+    assert target == {"user_id": "1"}
+    assert "Пространство: Механика &amp; сервис &lt;1&gt;" in text
+    assert '<a href="https://example.test">ссылка</a>' in text
+    assert any(button["payload"] == "w:0:m:pending:all" for row in buttons for button in row)
+
+
+def test_opening_post_does_not_change_selected_space(runtime, monkeypatch):
+    ad, _ = runtime
+    first, second = create(ad)["id"], create(ad, 22, -102)["id"]
+    spaces.select_for_user("1", first)
+
+    async def send(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(max_.Max, "send_for_approval", send)
+    with spaces.enter(spaces.get(second)):
+        core.db.execute("INSERT INTO drafts(id,platform,status,post,created) VALUES(1,'max','pending','Тест',?)",
+                        (time.time(),))
+        core.db.commit()
+        assert run(core.on_action(core.ADAPTERS["max"], "1", "show", 1, 1)) == (False, "")
+    assert spaces.for_user("1") == first
+
+
+def test_common_inbox_shortcut_keeps_source_card_and_selected_space(runtime, monkeypatch):
+    ad, _ = runtime
+    sid = create(ad)["id"]
+    spaces.select_for_user("1", sid)
+    deleted = []
+
+    async def call(*args, **kwargs):
+        return {}
+
+    async def delete(adapter, mid, uid):
+        deleted.append(mid)
+
+    async def send(*args, **kwargs):
+        return {"message": {"body": {"mid": "common-inbox"}}}
+
+    monkeypatch.setattr(max_.Max, "call", call)
+    monkeypatch.setattr(max_.Max, "_delete", delete)
+    monkeypatch.setattr(max_.Max, "_send", send)
+    monkeypatch.setattr(max_.Max, "send_menu", MAX_SEND_MENU)
+    ad._confirmations()[("max", "1")] = ("d:okyes:1:1:nonce",)
+    ad._ui_set("1", menu="root-confirmation")
+    ad._ui_set("review-inbox:1", menu=None)
+    run(ad.handle({"update_type": "message_callback",
+                   "callback": {"callback_id": "inbox", "user": {"user_id": "1"}, "payload": "w:0:m:pending:all"},
+                   "message": {"body": {"mid": "active-review-card"}}}))
+    assert not deleted
+    assert ad._ui("1")["menu"] == "root-confirmation"
+    assert ad._ui("review-inbox:1")["menu"] == "common-inbox"
+    assert spaces.for_user("1") == sid
+    assert ad._confirmations()[("max", "1")] == ("d:okyes:1:1:nonce",)
+
+
 def preview(ad, sid, text, uid="1"):
     run(core.on_menu(ad, uid, f"m:space_edit:{sid}"))
     run(core.on_text(ad, uid, text))
@@ -72,11 +155,12 @@ def test_management_panel_has_global_tools_and_separates_workspace_actions(runti
     text, rows = run(core.on_menu(ad, "1", "m:admin"))
     assert text == "Управление ботом"
     assert {payload for line in rows for _, payload in line} == {
-        "m:spaces", "m:status", "m:inbox", "m:upd", "m:root_mode", "m:root_workspace", "m:common_rules",
+        "m:spaces", "m:pending:all", "m:status", "m:inbox", "m:upd", "m:root_mode", "m:root_workspace", "m:common_rules",
     }
     with spaces.enter(spaces.get(child["id"])):
         text, rows = run(core.on_menu(core.ADAPTERS["max"], "1", "m:admin"))
         assert any(payload == "m:pending" for line in rows for _, payload in line)
+        assert any(payload == "w:0:m:pending:all" for line in rows for _, payload in line)
         assert any(payload == "w:0:m:admin" for line in rows for _, payload in line)
 
 
@@ -198,14 +282,14 @@ def test_max_admin_receives_member_drafts_and_publishes_to_each_spaces_groups(ru
             assert run(ops.flush_deferred()) == 1
             assert not core.db.execute("SELECT 1 FROM deferred").fetchone()
 
-    # Opening the callback selects its namespace even if the reviewer last used another team.
+    # The callback opens the correct draft without changing the reviewer's menu selection.
     async def scenario():
         for row in (second, first):
             assert spaces.INSTALLED and ad.workspace_id == 0
             await ad.handle({"update_type": "message_callback", "callback": {
                 "callback_id": f"review-{row['id']}", "user": {"user_id": 1},
                 "payload": f"w:{row['id']}:d:show:1:1"}})
-            assert spaces.for_user("1") == row["id"]
+            assert spaces.for_user("1") == 0
             with spaces.enter(spaces.get(row["id"])):
                 assert (await core.on_action(core.ADAPTERS["max"], "1", "okyes", 1, 1))[0]
 

@@ -29,6 +29,10 @@ from services import publication
 
 log = logging.getLogger("max")
 API = "https://platform-api2.max.ru"
+REVIEW_CLEANUP_BATCH = 20
+REVIEW_CLEANUP_TIMEOUT = 10
+REVIEW_CLEANUP_BUDGET = 15
+REVIEW_CLEANUP_ATTEMPTS = 5
 
 
 class _RateGate:
@@ -309,12 +313,15 @@ class Max(core.Adapter):
                         (op, str(mid), str(uid or ""), now + max(0, delay), now))
         core.db.commit()
 
-    async def _delete(self, mid, uid=None, queue_on_fail=True):
+    async def _delete(self, mid, uid=None, queue_on_fail=True, *, review_cleanup=False):
         """Удаляет своё сообщение. 404 означает, что желаемое состояние уже достигнуто."""
         try:
             await self.call("DELETE", "/messages", params={"message_id": mid})
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code != 404:
+                if review_cleanup and exc.response.status_code in (403, 405):
+                    log.warning("MAX запретил удаление карточки %s", mid)
+                    return None  # удаление недоступно, попробуем снять кнопки
                 if queue_on_fail:
                     self._queue_ui_cleanup("delete", mid, uid)
                 log.warning("не удалось удалить сообщение %s", mid, exc_info=True)
@@ -324,17 +331,24 @@ class Max(core.Adapter):
                 self._queue_ui_cleanup("delete", mid, uid)
             log.warning("не удалось удалить сообщение %s", mid, exc_info=True)
             return False
-        if uid is not None:  # удалённое сообщение больше не держит кнопку «Меню админа»
-            btn = self._ui(uid)["btn"]
-            if btn and btn.get("mid") == mid:
-                self._ui_set(uid, btn=None)
-        core.db.execute("DELETE FROM max_button_cache WHERE mid=?", (mid,))
-        core.db.execute("DELETE FROM max_draft_ui WHERE mid=?", (mid,))
-        core.db.execute("DELETE FROM max_draft_recipient WHERE mid=?", (mid,))
-        core.db.execute("DELETE FROM max_notices WHERE mid=?", (mid,))
-        core.db.execute("DELETE FROM max_ui_cleanup WHERE mid=?", (mid,))
-        core.db.commit()
+        self._forget_deleted_ui(mid, uid)
         return True
+
+    def _forget_deleted_ui(self, mid, uid):
+        if uid is not None:
+            ui = self._ui(uid)
+            remove_menu = ui["menu"] == mid
+            remove_btn = (ui["btn"] or {}).get("mid") == mid
+            if remove_menu or remove_btn:
+                self._ui_set(uid, menu=None if remove_menu else ..., btn=None if remove_btn else ...)
+        for table in ("max_button_cache", "max_draft_ui", "max_draft_recipient", "max_approval_delivery", "max_notices", "max_ui_cleanup"):
+            core.db.execute(f"DELETE FROM {table} WHERE mid=?", (mid,))
+        core.db.commit()
+
+    @staticmethod
+    def _forget_draft_keyboard(mid):
+        for table in ("max_button_cache", "max_draft_ui", "max_draft_recipient"):
+            core.db.execute(f"DELETE FROM {table} WHERE mid=?", (mid,))
 
     async def _strip_admin_button(self, prev: dict, draft_buttons=False, replacement=None, queue_on_fail=True):
         lock = self._send_locks.setdefault("message:" + str(prev["mid"]), asyncio.Lock())
@@ -398,28 +412,123 @@ class Max(core.Adapter):
                 return await self._edit_buttons(prev, draft_buttons, replacement, use_cache=False)
             log.warning("не удалось убрать кнопку меню из сообщения %s", prev.get("mid"), exc_info=True)
 
+    def _queue_terminal_review_cleanup(self):
+        now = time.time()
+        core.db.execute("""INSERT INTO max_ui_cleanup(op,mid,uid,next_try,created)
+                           SELECT 'delete_review',u.mid,COALESCE(r.uid,(
+                               SELECT a.uid FROM max_approval_delivery a
+                               WHERE a.did=u.did AND a.attempt=u.attempt AND a.mid=u.mid LIMIT 1
+                           ),''),?,?
+                           FROM max_draft_ui u JOIN drafts d ON d.id=u.did
+                           LEFT JOIN max_draft_recipient r ON r.mid=u.mid
+                           WHERE d.status IN ('published','deleted','expired')
+                           AND NOT EXISTS (SELECT 1 FROM max_ui_cleanup q WHERE q.mid=u.mid
+                                           AND q.op IN ('delete','delete_review','strip_review'))
+                           ORDER BY u.mid LIMIT ?""", (now, now, REVIEW_CLEANUP_BATCH))
+        core.db.execute("""DELETE FROM max_ui_cleanup WHERE op='strip_draft' AND mid IN
+                           (SELECT mid FROM max_ui_cleanup WHERE op='delete_review')""")
+        core.db.commit()
+
+    @staticmethod
+    def _fallback_review_cleanup(mid):
+        core.db.execute("""UPDATE max_ui_cleanup SET op='strip_review',attempts=0,next_try=?,last_error=''
+                           WHERE op='delete_review' AND mid=?""", (time.time(), mid))
+        core.db.commit()
+        return True
+
+    async def _delete_review_card(self, mid, uid):
+        row = core.db.execute("""SELECT u.did,u.attempt FROM max_draft_ui u JOIN drafts d ON d.id=u.did
+                                 WHERE u.mid=? AND d.status IN ('published','deleted','expired')""", (mid,)).fetchone()
+        if not row:
+            return True
+        if uid is None:
+            # Legacy rows may represent other menus with draft callbacks. Verify
+            # the original delivery keyboard in a private dialog before deleting.
+            try:
+                message = await self.call("GET", "/messages/" + quote(mid, safe=""))
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code == 404:
+                    self._forget_deleted_ui(mid, uid)
+                    return True
+                return None if exc.response.status_code in (403, 405) else False
+            except (httpx.HTTPError, TimeoutError, RuntimeError, ValueError):
+                return False
+            recipient = message.get("recipient") if isinstance(message, dict) else None
+            if isinstance(recipient, dict) and recipient.get("chat_type") in ("chat", "channel"):
+                self._forget_draft_keyboard(mid)
+                return True
+            uid = self._review_card_recipient(message, mid, row["did"], row["attempt"])
+            if uid is None:
+                return None
+            core.db.execute("UPDATE max_ui_cleanup SET uid=? WHERE op='delete_review' AND mid=?", (uid, mid))
+            core.db.commit()
+        return await self._delete(mid, uid, queue_on_fail=False, review_cleanup=True)
+
+    @staticmethod
+    def _review_card_recipient(message, mid, did, attempt):
+        suffix = f":{did}:{attempt}"
+        try:
+            recipient = message["recipient"]
+            body = message["body"]
+            if recipient.get("chat_type") != "dialog" or body.get("mid") != mid:
+                return None
+            uid = recipient.get("user_id")
+            if not isinstance(uid, (int, str)) or not str(uid):
+                return None
+            actions = {p.split(":")[1] for att in body.get("attachments") or [] if att["type"] == "inline_keyboard"
+                       for row in att["payload"]["buttons"] for button in row if button.get("type") == "callback"
+                       if (p := spaces.payload(button)).startswith("d:") and p.endswith(suffix) and p.count(":") == 3}
+        except (AttributeError, IndexError, KeyError, TypeError):
+            return None
+        actions.discard("source")
+        if actions == {"del", "ok", "change"} or (
+                len(actions) == 3 and {"del", "redo"} <= actions and any(re.fullmatch(r"choose_[0-9]+", action) for action in actions)):
+            return str(uid)
+        return None
+
     async def _process_ui_cleanup(self, limit=20):
         now = time.time()
+        loop = asyncio.get_running_loop()
+        review_deadline = loop.time() + REVIEW_CLEANUP_BUDGET
         rows = core.db.execute("""SELECT * FROM max_ui_cleanup WHERE next_try<=?
                                   ORDER BY created LIMIT ?""", (now, limit)).fetchall()
         for row in rows:
             op, mid, uid = row["op"], row["mid"], row["uid"] or None
+            attempts = row["attempts"] + 1
             if op == "delete":
                 ok = await self._delete(mid, uid, queue_on_fail=False)
+            elif op in ("delete_review", "strip_review"):
+                if loop.time() >= review_deadline:
+                    continue
+                try:
+                    async with asyncio.timeout_at(min(review_deadline, loop.time() + REVIEW_CLEANUP_TIMEOUT)):
+                        if op == "delete_review":
+                            ok = await self._delete_review_card(mid, uid)
+                        else:
+                            ok = await self._strip_admin_button({"mid": mid}, draft_buttons=True, queue_on_fail=False)
+                except TimeoutError:
+                    ok = False
+                if op == "delete_review" and (ok is None or (not ok and attempts >= REVIEW_CLEANUP_ATTEMPTS)):
+                    ok = self._fallback_review_cleanup(mid)
+                elif op == "strip_review" and not ok and attempts >= REVIEW_CLEANUP_ATTEMPTS:
+                    log.warning("MAX не позволил убрать кнопки завершённой карточки %s", mid)
+                    ok = True  # terminal callbacks already reject further draft actions
             elif op in ("strip_admin", "strip_draft"):
+                if op == "strip_draft" and core.db.execute("""SELECT 1 FROM max_draft_recipient r
+                        JOIN max_draft_ui u ON u.mid=r.mid JOIN drafts d ON d.id=u.did WHERE r.mid=?""", (mid,)).fetchone():
+                    core.db.execute("DELETE FROM max_ui_cleanup WHERE op=? AND mid=?", (op, mid))
+                    core.db.commit()
+                    continue
                 ok = await self._strip_admin_button({"mid": mid}, draft_buttons=op == "strip_draft",
                                                     queue_on_fail=False)
             else:
                 ok = True
             if ok is True:
-                if op == "strip_draft":
-                    core.db.execute("DELETE FROM max_button_cache WHERE mid=?", (mid,))
-                    core.db.execute("DELETE FROM max_draft_ui WHERE mid=?", (mid,))
-                    core.db.execute("DELETE FROM max_draft_recipient WHERE mid=?", (mid,))
+                if op in ("strip_draft", "strip_review"):
+                    self._forget_draft_keyboard(mid)
                 core.db.execute("DELETE FROM max_ui_cleanup WHERE op=? AND mid=?", (op, mid))
                 core.db.commit()
                 continue
-            attempts = row["attempts"] + 1
             delay = min(30 * 2 ** (attempts - 1), 3600) if attempts < 8 else 6 * 3600
             core.db.execute("""UPDATE max_ui_cleanup SET attempts=?,next_try=?,last_error=?
                                WHERE op=? AND mid=?""",
@@ -427,13 +536,15 @@ class Max(core.Adapter):
             core.db.commit()
 
     async def cleanup_stale_buttons(self):
+        self._queue_terminal_review_cleanup()
         await self._process_ui_cleanup()
         for path, entry in list(self._upload_cache.items()):
             if time.monotonic() >= entry[2] or not Path(path).exists():
                 self._upload_cache.pop(path, None)
         stale = ("SELECT u.* FROM max_draft_ui u LEFT JOIN drafts d ON d.id=u.did "
-                 "WHERE (d.id IS NULL OR d.status IN ('published','deleted','expired') OR d.attempts!=u.attempt) "
-                 "AND NOT EXISTS (SELECT 1 FROM max_ui_cleanup q WHERE q.mid=u.mid AND q.op='strip_draft') ")
+                 "WHERE (d.id IS NULL OR (d.status='pending' AND d.attempts!=u.attempt "
+                 "AND NOT EXISTS (SELECT 1 FROM max_draft_recipient r WHERE r.mid=u.mid))) "
+                 "AND NOT EXISTS (SELECT 1 FROM max_ui_cleanup q WHERE q.mid=u.mid AND q.op IN ('delete','strip_draft')) ")
         cursor = getattr(self, "_stale_cursor", "")
         rows = core.db.execute(stale + "AND u.mid>? ORDER BY u.mid LIMIT 20", (cursor,)).fetchall()
         if not rows and cursor:
@@ -442,9 +553,7 @@ class Max(core.Adapter):
             # A permanently uneditable message must not starve all later cleanups.
             self._stale_cursor = row["mid"]
             if await self._strip_admin_button({"mid": row["mid"]}, draft_buttons=True):
-                core.db.execute("DELETE FROM max_button_cache WHERE mid=?", (row["mid"],))
-                core.db.execute("DELETE FROM max_draft_ui WHERE mid=?", (row["mid"],))
-                core.db.execute("DELETE FROM max_draft_recipient WHERE mid=?", (row["mid"],))
+                self._forget_draft_keyboard(row["mid"])
                 core.db.commit()
 
     async def _send(self, target: dict, post: str, photo: str | None = None, buttons=None, silent=False, video=None, media=None,
@@ -623,6 +732,27 @@ class Max(core.Adapter):
                 self._queue_ui_cleanup("delete", old["mid"], uid)
         core.db.commit()
 
+    @staticmethod
+    def _approval_text(post, model=None):
+        headings = []
+        if spaces.INSTALLED:
+            space = spaces.CURRENT.get()
+            name = space.name if space else spaces.root().name
+            headings.append(f"Пространство: {' '.join(name.split())[:80]} (№{spaces.active_id()})")
+        if model is not None:
+            headings.append(f"Модель: {model}")
+        if not headings:
+            return post, ""
+        header = "\n".join(headings) + "\n\n"
+        plain = post.plain if isinstance(post, post_footer.LinkedPost) else post
+        formatted = html.escape(header) + post if isinstance(post, post_footer.LinkedPost) else header + post
+        if len(formatted.encode("utf-16-le")) // 2 <= 4000:
+            if isinstance(post, post_footer.LinkedPost):
+                formatted = post_footer.LinkedPost(formatted, header + plain)
+            return formatted, ""
+        # The reviewer must see the entire post, including its links.
+        return post, " · ".join(headings)[:128]
+
     async def send_for_approval(self, approver, did, photo, post, silent=False, video=None, media=None, resume=False):
         def require_access():
             current = core.get(did)
@@ -638,6 +768,13 @@ class Max(core.Adapter):
         preview = dict(settings)
         if not preview.get("max"):
             preview["max"] = preview.get("tg", "")
+        inbox = []
+        if spaces.INSTALLED and spaces.global_admin(approver):
+            inbox = [[{"type": "callback", "text": "📋 На проверке во всех пространствах", "payload": "w:0:m:pending:all"}]]
+
+        def heading_button(label):
+            return [[{"type": "callback", "text": label, "payload": f"d:source:{did}:{n}"}]] if label else []
+
         options = json.loads(d.get("candidates") or "[]")
         if options:
             delivered = 0
@@ -657,20 +794,11 @@ class Max(core.Adapter):
                     delivered_mids.append(saved_mid)
                     delivered += 1
                     continue
-                content = post_footer.render(option["post"], "max", preview)
-                header = f"Модель: {option['model']}\n\n"
-                if isinstance(content, post_footer.LinkedPost):
-                    content = post_footer.LinkedPost(html.escape(header) + content, header + content.plain)
-                else:
-                    content = header + content
-                if len(content.encode("utf-16-le")) // 2 > 4000:
-                    require_access()
-                    await self.notify(approver, f"Вариант {option['model']} слишком длинный для показа со ссылкой.")
-                    continue
+                content, label = self._approval_text(post_footer.render(option["post"], "max", preview), option["model"])
                 rows = [[{"type": "callback", "text": "✅ Выбрать этот вариант", "payload": f"d:choose_{index}:{did}:{n}"}],
                         [{"type": "callback", "text": "🔁 Заново", "payload": f"d:redo:{did}:{n}"}],
                         [{"type": "callback", "text": "❌ Отклонить материал", "payload": f"d:del:{did}:{n}"}]]
-                resp = await self._send({"user_id": approver}, content, photo, rows, silent=silent, video=video, media=media,
+                resp = await self._send({"user_id": approver}, content, photo, rows + heading_button(label) + inbox, silent=silent, video=video, media=media,
                                         preflight=require_access)
                 sent_mid = _mid(resp)
                 if resume:
@@ -681,14 +809,14 @@ class Max(core.Adapter):
                 raise RuntimeError("Нет доступных вариантов для согласования")
             self._record_draft_delivery(delivered_mids, approver, did, n)
             return
-        post = post_footer.render(post, "max", preview)
+        post, label = self._approval_text(post_footer.render(post, "max", preview))
         buttons = [[{"type": "callback", "text": label, "payload": payload}
                     for label, payload in row] for row in core.approval_rows(did, n)]
         saved_mid = await self._approval_delivery_mid(did, n, approver, -1) if resume else None
         if saved_mid:
             self._record_draft_delivery([saved_mid], approver, did, n)
             return
-        resp = await self._send({"user_id": approver}, post, photo, buttons, silent=silent, video=video, media=media,
+        resp = await self._send({"user_id": approver}, post, photo, buttons + heading_button(label) + inbox, silent=silent, video=video, media=media,
                                 preflight=require_access)
         sent_mid = _mid(resp)
         if resume:
@@ -739,9 +867,10 @@ class Max(core.Adapter):
         # экранах, кроме самой главной страницы меню админа (там она не нужна, а на остальных — путь назад).
         main = bool(rows) and rows == core.menu_for(self, user_id)
         resp = await self._send({"user_id": user_id}, text, None, buttons, silent=silent, admin_menu=not main, preflight=preflight)
-        old, new = self._ui(user_id)["menu"], _mid(resp)
+        menu_key = f"review-inbox:{user_id}" if nav.get("review_inbox") else user_id
+        old, new = self._ui(menu_key)["menu"], _mid(resp)
         nav["sent_menu"] = True
-        self._ui_set(user_id, menu=new)
+        self._ui_set(menu_key, menu=new)
         if old and old != new:
             nav["deleted"] = old
             await self._delete(old, user_id)
@@ -1028,11 +1157,12 @@ class Max(core.Adapter):
         payload = cb.get("payload")
         if not isinstance(payload, str):
             return  # payload не обязателен в официальной схеме Callback
-        if not payload.startswith(("m:compare", "m:models_")):
+        review_inbox = spaces.is_review_inbox(payload)
+        if not review_inbox and not payload.startswith(("m:compare", "m:models_")):
             comparison.picker_state().pop((self.name, str(uid)), None)
         expected_channels = None
         closure_snapshot = None
-        if not payload.startswith(("m:proleok:", "m:pdelok:")):
+        if not review_inbox and not payload.startswith(("m:proleok:", "m:pdelok:")):
             dialog_state.PendingMap(core.db, "people_confirmation").pop((self.name, str(uid)), None)
         parts = payload.split(":")
         if len(parts) >= 2 and parts[0] == "d" and parts[1] in self.CONFIRM_ACTIONS:
@@ -1050,10 +1180,10 @@ class Max(core.Adapter):
                 closure_snapshot = dialog_state.PendingMap(core.db, "confirmation_channels").get((self.name, str(uid)), {}).get(payload)
             self._clear_confirmation(uid)  # consume before the first await/mutation
             payload = ":".join(parts[:4])
-        else:
+        elif not review_inbox:
             self._clear_confirmation(uid)  # cancellation or another menu supersedes the prompt
         pressed = ((cb.get("message") or {}).get("body") or {}).get("mid")  # сообщение, под которым нажали
-        ctx = {"uid": str(uid), "sent_menu": False}
+        ctx = {"uid": str(uid), "sent_menu": False, "review_inbox": review_inbox}
         parts = payload.split(":")
         if pressed and len(parts) == 4 and parts[0] == "d" and parts[1] in ("redo", "change", "length", "back"):
             ctx["inline_mid"] = pressed
@@ -1090,7 +1220,7 @@ class Max(core.Adapter):
         if ok and pressed and pressed != ctx.get("deleted"):
             tracked = self._ui(uid)["menu"]
             if payload.startswith("m:"):
-                if payload != "m:admin" and pressed != tracked:
+                if not review_inbox and payload != "m:admin" and pressed != tracked:
                     await self._delete(pressed, uid)  # старое меню вне учёта (например, от прошлой версии бота)
             elif pressed == tracked and not ctx["sent_menu"]:
                 await self._delete(pressed, uid)  # подтверждение или подменю закрыто нажатием без нового меню

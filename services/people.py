@@ -7,6 +7,8 @@ import dialog_state
 import ops
 import spaces
 
+REVIEW_ALL_BUTTON = "📋 На проверке во всех пространствах"
+
 
 def is_admin(adapter: core.Adapter, uid) -> bool:
     return str(uid) in (getattr(adapter, "admins", None) or [])
@@ -163,6 +165,7 @@ def menu_for(adapter: core.Adapter, uid) -> list:
         return []
     if spaces.INSTALLED and core.is_global_admin(adapter, uid):
         rows = [[("🏢 Рабочие пространства", "m:spaces")],
+                [(REVIEW_ALL_BUTTON, "m:pending:all")],
                 [("📝 Общие правила", "m:common_rules")],
                 [("📊 Общий статус", "m:status"), ("📥 Общая очередь", "m:inbox")],
                 [("🔄 Обновить", "m:upd"), ("⚙️ Режим №0", "m:root_mode")]]
@@ -175,6 +178,8 @@ def menu_for(adapter: core.Adapter, uid) -> list:
 def workspace_menu(adapter, uid):
     rows = [list(r) for r in core.MENU]
     rows.append([("📋 На проверке", "m:pending")])
+    if spaces.INSTALLED and adapter.name == "max" and spaces.global_admin(uid):
+        rows.append([(REVIEW_ALL_BUTTON, "w:0:m:pending:all")])
     if spaces.INSTALLED and spaces.active_id() and spaces.global_admin(uid):
         rows.append([("🏠 Главное управление", "w:0:m:admin")])
     if spaces.INSTALLED and not spaces.active_id() and core.is_global_admin(adapter, uid):
