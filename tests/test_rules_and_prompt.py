@@ -36,7 +36,7 @@ def test_admin_can_pause_individual_rules_and_the_whole_list(tg, monkeypatch):
         return next(payload for row in rows for _, payload in row if payload.startswith(prefix))
 
     _, rows = run(core.on_menu(tg, "1", "m:post_settings"))
-    assert {payload for row in rows for _, payload in row} == {"m:rules", "m:compare", "m:footer"}
+    assert {payload for row in rows for _, payload in row} == {"m:rules", "m:footer"}
     assert "администратор" in run(core.on_menu(tg, "7", "m:post_settings"))[0]
     editor_rules.add("Сокращать заголовки")
     editor_rules.add("Писать короткие абзацы")
