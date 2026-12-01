@@ -206,7 +206,7 @@ def test_management_panel_has_global_tools_and_separates_workspace_actions(runti
         "m:spaces", "m:pending:all:0", "m:common_rules", "m:service",
     }
     _, service = run(core.on_menu(ad, "1", "m:service"))
-    assert {payload for line in service for _, payload in line} == {"m:status", "m:inbox", "m:upd"}
+    assert {payload for line in service for _, payload in line} == {"m:status", "m:inbox", "m:compare", "m:upd"}
     _, card = run(core.on_menu(ad, "1", f"m:space:{child['id']}"))
     assert {f"w:{child['id']}:m:{act}" for act in ("people", "post_settings", "notif")} <= {
         payload for line in card for _, payload in line
@@ -216,6 +216,8 @@ def test_management_panel_has_global_tools_and_separates_workspace_actions(runti
         assert any(payload == "m:pending" for line in rows for _, payload in line)
         assert any(payload == "w:0:m:pending:all:0" for line in rows for _, payload in line)
         assert any(payload == "w:0:m:admin" for line in rows for _, payload in line)
+        _, post_settings = run(core.on_menu(core.ADAPTERS["max"], "1", "m:post_settings"))
+        assert {payload for line in post_settings for _, payload in line} == {"m:rules", "m:footer"}
 
 
 def test_max_navigation_opens_central_menu_and_keeps_team_actions_role_gated(runtime, monkeypatch):
@@ -1039,32 +1041,95 @@ def test_existing_member_becomes_protected_primary_owner_without_global_powers(r
     assert not spaces.global_admin("22") and not core.is_global_admin(ad, "22")
 
 
-def test_model_picker_selections_are_independent_and_persist_in_each_workspace(runtime, monkeypatch):
-    import httpx
+def test_global_model_picker_applies_to_active_and_new_workspaces(runtime, monkeypatch, png, llm):
     from test_model_picker import INFO, PAIR
 
     import comparison
 
     ad, _ = runtime
+    seed_service_only()
     first, second = create(ad), create(ad, 22, -102)
     a, b = spaces.get(first["id"]), spaces.get(second["id"])
     monkeypatch.setattr(core, "PROVIDER", "openai")
     monkeypatch.setenv("LLM_BASE_URL", "https://api.aitunnel.ru/v1")
-    original = httpx.AsyncClient
-    monkeypatch.setattr(comparison.httpx, "AsyncClient", lambda **kw: original(
-        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={name: INFO for name in PAIR})), **kw))
+    monkeypatch.setattr(comparison, "fetch_catalog", AsyncMock(return_value={name: INFO for name in PAIR}))
+    monkeypatch.setattr(max_.Max, "send_for_approval", AsyncMock())
+    old_selection = '{"enabled":true,"models":["gpt-4o-mini"]}'
     with spaces.enter(a):
         own = core.ADAPTERS["max"]
-        run(core.on_menu(own, "11", "m:compare_pick"))
-        state = comparison.picker_state()[("max", "11")]
-        save = f"m:models_save:{state['token']}:{state['revision']}"
-        assert "сохранены" in run(core.on_menu(own, "11", save))[0]
-        assert comparison.config()["models"] == PAIR
+        ops.set_setting("model_comparison", old_selection)
+        assert not comparison.config()["enabled"]
+        assert "главный администратор" in run(core.on_menu(own, "11", "m:compare_pick"))[0]
+        assert run(core.on_menu(own, "1", "m:compare_set:0"))[1] == [
+            [("🤖 Модели генерации", "w:0:m:compare")]
+        ]
+    ops.set_setting("model_comparison", '{"enabled":true,"models":["gpt-4.1-mini"]}')
     with spaces.enter(b):
-        assert not comparison.config()["enabled"]
-        assert "уже закрыт" in run(core.on_menu(core.ADAPTERS["max"], "22", save))[0]
-        assert not comparison.config()["enabled"]
-    assert not comparison.config()["enabled"]  # root has its own selection
+        assert comparison.config()["models"] == PAIR[:1]
+    _, models = run(core.on_menu(ad, "1", "m:compare"))
+    old_reset = next(payload for row in models for label, payload in row if label == "Модель по умолчанию")
+    assert "устарела" in run(core.on_menu(ad, "1", "m:compare_set:0"))[0]
+    assert comparison.config()["enabled"]
+    run(core.on_menu(ad, "1", "m:compare_refresh"))
+    state = comparison.picker_state()[("max", "1")]
+    save = f"m:models_save:{state['token']}:{state['revision']}"
+    with spaces.enter(a):
+        assert "главный администратор" in run(core.on_menu(core.ADAPTERS["max"], "11", save))[0]
+    assert "сохранены для всех пространств" in run(core.on_menu(ad, "1", save))[0]
+    assert "Настройки уже изменились" in run(core.on_menu(ad, "1", old_reset))[0]
+    c = spaces.get(create(ad, 33, -103)["id"])
+    llm.reply = lambda system, text: comparison.MODEL.get()
+    for space, uid in ((a, "11"), (b, "22"), (c, "33")):
+        with spaces.enter(space):
+            assert comparison.config()["models"] == PAIR
+            did = run(core.submit(core.ADAPTERS["max"], uid, "Автор", "Описание", png))
+            assert core.get(did)["post"] == PAIR[0]
+    assert len(llm.calls) == 6
     run(spaces.close())
     with spaces.enter(spaces.get(first["id"])):
         assert comparison.config()["models"] == PAIR
+        assert ops.get_setting("model_comparison") == old_selection
+    _, models = run(core.on_menu(ad, "1", "m:compare"))
+    reset = next(payload for row in models for label, payload in row if label == "Модель по умолчанию")
+    run(core.on_menu(ad, "1", reset))
+    assert not comparison.config()["enabled"]
+
+
+def test_models_open_from_service_as_one_global_max_menu(runtime, monkeypatch):
+    import httpx
+    from test_admin_menu_button import Api, buttons
+    from test_model_picker import INFO, PAIR
+
+    import comparison
+
+    ad, _ = runtime
+    seed_service_only()
+    api = Api()
+    monkeypatch.setattr(max_.Max, "send_menu", MAX_SEND_MENU)
+    monkeypatch.setattr(comparison, "fetch_catalog", AsyncMock(return_value={name: INFO for name in PAIR}))
+    core.db.execute("DELETE FROM max_ui")
+    core.db.commit()
+
+    async def press(payload, mid=None):
+        await ad.handle({"update_type": "message_callback",
+                         "callback": {"callback_id": payload, "user": {"user_id": 1}, "payload": payload},
+                         "message": {"body": {"mid": mid}} if mid else None})
+
+    async def scenario():
+        await ad.http.aclose()
+        ad.http = httpx.AsyncClient(base_url=max_.API, transport=httpx.MockTransport(api.handler))
+        await press("w:0:m:service")
+        mid = f"m{api.n}"
+        models = next(b["payload"] for b in buttons(api.messages[mid]) if b["text"] == "🤖 Модели генерации")
+        await press(models, mid)
+        assert "Для всех пространств" in api.messages[mid]["text"]
+        pick = next(b["payload"] for b in buttons(api.messages[mid]) if b["text"] == "☑ Выбрать модели")
+        await press(pick, mid)
+        save = next(b["payload"] for b in buttons(api.messages[mid]) if b["text"] == "✅ Сохранить")
+        assert save.startswith("w:0:m:models_save:")
+        await press(save, mid)
+        assert comparison.config()["models"] == PAIR
+        assert any(b["payload"] == "w:0:m:service" for b in buttons(api.messages[mid]))
+        assert len(api.of("POST")) == 1
+
+    run(scenario())

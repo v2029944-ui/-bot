@@ -206,12 +206,19 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
             return "⛔ Общий список доступен только главному администратору.", None
         return _global_review_menu(uid, parts)
     common = act in COMMON_RULE_ACTIONS
+    models = comparison.is_menu_action(act)
     if common and (not spaces.INSTALLED or not core.is_global_admin(adapter, uid)):
         return "⛔ Общие правила меняет только главный администратор из панели управления.", None
+    if models:
+        if spaces.INSTALLED and not core.is_global_admin(adapter, uid):
+            rows = [[("🤖 Модели генерации", "w:0:m:compare")]] if spaces.global_admin(uid) else None
+            return "Общие модели генерации настраивает главный администратор в разделе «Обслуживание».", rows
+        if not core.is_admin(adapter, uid):
+            return "⛔ Настройка доступна только администратору.", None
     if spaces.in_management_only():
         if not core.is_global_admin(adapter, uid):
             return "Откройте рабочее пространство или попросите администратора добавить вас в команду.", None
-        if (act not in MANAGEMENT_ACTIONS and not common) or payload == "m:status:workspace":
+        if (act not in MANAGEMENT_ACTIONS and not common and not models) or payload == "m:status:workspace":
             return "Выберите команду в «Команды и люди».", core.menu_for(adapter, uid)
     if payload == "m:check_llm":
         if not core.can_status(adapter, uid):
@@ -223,7 +230,7 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
         return await spaces.settings_menu(adapter, uid, payload, parts)
     if act == "space_apply":
         return await spaces.lifecycle_menu(adapter, uid, payload, parts)
-    if not payload.startswith(("m:compare", "m:models_")):
+    if not models:
         comparison.picker_state().pop((adapter.name, uid), None)
     dialog_state.PendingMap(core.db, "input_cancel").pop((adapter.name, uid), None)
     for waiting in (core.WAITING, core.WAITING_EDIT, core.WAITING_REJECT):  # любой переход по меню отменяет ожидание текста
@@ -254,13 +261,12 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
             return core.SUBMISSION_HELP, None
         rows = [[("📊 Статус", "m:status"), ("📥 Очередь материалов", "m:inbox")]]
         if core.is_global_admin(adapter, uid):
-            rows.append([("🔄 Обновить", "m:upd")])
+            rows += [[("🤖 Модели генерации", "m:compare")], [("🔄 Обновить", "m:upd")]]
         return "Обслуживание", rows
     if act in ("post_settings", "rules", "rules_set", "rule_set", "del", "add") and not core.is_admin(adapter, uid):
         return "⛔ Настройки меняет только администратор.", None
     if act == "post_settings":
         return "Настройки постов", [[("📝 Правила стиля", "m:rules")],
-                                    [("🤖 Модели генерации", "m:compare")],
                                     [("🔗 Ссылка в постах", "m:footer")]]
     if act in ("member", "space_member", "inv", "invn"):  # старые кнопки ведут в действующее добавление
         if not core.is_admin(adapter, uid):
@@ -284,12 +290,10 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
         return "Эта операция доступна главному администратору в основном пространстве.", None
     if act in ("upd", "updgo") and not core.is_global_admin(adapter, uid):
         return "⛔ Обновление запускает только администратор из MAX_ADMINS (главный).", None
-    if act in ("compare", "compare_toggle", "compare_set", "compare_refresh", "compare_pick") or act.startswith("models_"):
-        if not core.is_admin(adapter, uid):
-            return "⛔ Настройка доступна только администратору.", None
+    if models:
         if act == "compare_refresh":
             return await comparison.menu(refresh=True, adapter=adapter, uid=uid)
-        if act == "compare_toggle":
+        if act == "compare_toggle" or (act == "compare_set" and spaces.INSTALLED):
             text, rows = await comparison.menu(adapter=adapter, uid=uid)
             return "Эта кнопка устарела. Используйте новую кнопку ниже.\n\n" + text, rows
         if act == "compare_set":
@@ -577,6 +581,7 @@ async def on_text(adapter: core.Adapter, user_id, text: str) -> bool:
     cmd = t.split(maxsplit=1)[0].split("@")[0].lower() if t.startswith("/") else ""
     if cmd in ("/cancel", "/status"):
         spaces.clear_review_confirmation(uid)
+        comparison.picker_state().pop((adapter.name, uid), None)
     if cmd == "/status":
         if not core.is_member(adapter, uid):
             return False
