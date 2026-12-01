@@ -35,6 +35,10 @@ REVIEW_CLEANUP_BUDGET = 15
 REVIEW_CLEANUP_ATTEMPTS = 5
 
 
+class MaxOperationRejected(RuntimeError):
+    """MAX explicitly rejected an operation in a successful HTTP response."""
+
+
 class _RateGate:
     """Simple sliding-window limiter for documented MAX API request caps."""
 
@@ -176,7 +180,7 @@ class Max(core.Adapter):
         result = r.json() if r.content else {}
         if isinstance(result, dict) and result.get("success") is False:
             # SimpleQueryResult допускает отказ операции даже при HTTP 200.
-            raise RuntimeError("MAX не выполнил запрос: " + str(result.get("message") or "success=false"))
+            raise MaxOperationRejected("MAX не выполнил запрос: " + str(result.get("message") or "success=false"))
         return result
 
     async def check_channel(self, channel: str) -> str:
@@ -437,6 +441,18 @@ class Max(core.Adapter):
 
     def _queue_terminal_review_cleanup(self):
         now = time.time()
+        # An older revision may already be queued for ordinary deletion. Once
+        # closed, give it the same bounded cleanup as the final revision.
+        core.db.execute("""UPDATE OR IGNORE max_ui_cleanup AS q
+                           SET op='delete_review',next_try=?,attempts=0
+                           WHERE q.op='delete' AND EXISTS (
+                               SELECT 1 FROM max_draft_ui u JOIN drafts d ON d.id=u.did
+                               WHERE u.mid=q.mid AND d.status IN ('published','deleted','expired'))
+                           AND NOT EXISTS (
+                               SELECT 1 FROM max_ui_cleanup s WHERE s.mid=q.mid AND s.op='strip_review')""", (now,))
+        core.db.execute("""DELETE FROM max_ui_cleanup AS q WHERE q.op='delete' AND EXISTS (
+                               SELECT 1 FROM max_ui_cleanup s WHERE s.mid=q.mid
+                               AND s.op IN ('delete_review','strip_review'))""")
         core.db.execute("""INSERT INTO max_ui_cleanup(op,mid,uid,next_try,created)
                            SELECT 'delete_review',u.mid,COALESCE(r.uid,(
                                SELECT a.uid FROM max_approval_delivery a
@@ -924,14 +940,13 @@ class Max(core.Adapter):
                 return None
             body = self._menu_edit_body(uid, text, buttons, with_admin)
             try:
-                result = await self._edit_menu_message(mid, body, preflight)
+                await self._edit_menu_message(mid, body, preflight)
+            except MaxOperationRejected:
+                return None
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code in (400, 403, 404, 405):
                     return None  # MAX rejected the edit. The existing send path can deliver the screen.
                 raise
-            if isinstance(result, dict) and result.get("success") is False:
-                return None
-
             previous = self._ui(uid)["btn"]
             self._release_menu_location(uid, mid, location)
             self._cancel_menu_cleanup(mid)
@@ -967,7 +982,9 @@ class Max(core.Adapter):
             deleted = nav.setdefault("deleted_menus", set())
             for mid in candidates:
                 try:
-                    result = await self._edit_menu_message(mid, body, preflight)
+                    await self._edit_menu_message(mid, body, preflight)
+                except MaxOperationRejected:
+                    continue
                 except httpx.HTTPStatusError as exc:
                     if exc.response.status_code in (400, 403, 405):
                         continue
@@ -978,9 +995,6 @@ class Max(core.Adapter):
                         self._ui_set(menu_key, menu=None)
                     deleted.add(mid)
                     continue
-                if isinstance(result, dict) and result.get("success") is False:
-                    continue
-
                 previous = self._ui(uid)
                 if from_menu and source == mid:
                     self._release_menu_location(uid, mid, location)

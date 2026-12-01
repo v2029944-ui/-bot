@@ -1,8 +1,10 @@
+import httpx
+import pytest
 from conftest import run
 from test_admin_menu_button import Api, buttons
 from test_restart_navigation import callback, connect
 from test_review_card_cleanup import ReviewApi
-from test_workspace_settings import create
+from test_workspace_settings import create, seed_service_only
 from test_workspace_settings import runtime as runtime
 
 import core
@@ -142,8 +144,6 @@ def test_global_callbacks_open_matching_drafts_without_switching_inbox_route(run
 def test_review_open_and_rapid_refresh_edit_one_message_even_when_delete_is_denied(runtime, monkeypatch, request):
     import asyncio
 
-    import httpx
-
     ad, _ = runtime
     core.db.execute("DELETE FROM max_ui")
     core.db.commit()
@@ -179,9 +179,8 @@ def test_review_open_and_rapid_refresh_edit_one_message_even_when_delete_is_deni
     run(scenario())
 
 
-def test_review_recreates_missing_or_uneditable_message(runtime, monkeypatch, request):
-    import httpx
-
+@pytest.mark.parametrize("refusal", [403, 200])
+def test_review_recreates_missing_or_uneditable_message(runtime, monkeypatch, request, refusal):
     ad, _ = runtime
     core.db.execute("DELETE FROM max_ui")
     core.db.commit()
@@ -192,7 +191,7 @@ def test_review_recreates_missing_or_uneditable_message(runtime, monkeypatch, re
         status = 404
 
         async def handler(self, request):
-            if request.method == "PUT" and self.status != 200:
+            if request.method == "PUT" and self.status is not None:
                 return httpx.Response(self.status, json={"success": False})
             return await super().handler(request)
 
@@ -200,11 +199,11 @@ def test_review_recreates_missing_or_uneditable_message(runtime, monkeypatch, re
     connect(monkeypatch, api, [ad])
     run(ad.handle(callback(1, "w:0:m:pending:all:0", "gone")))
     assert len(api.of("POST")) == 1
-    api.status = 403
+    api.status = refusal
     run(ad.handle(callback(1, "w:0:m:pending:all", "draft-card")))
     assert ad._ui("review-inbox:1")["menu"] == "m2"
     assert [call[2]["message_id"] for call in api.of("DELETE")] == ["m1"]
-    api.status = 200
+    api.status = None
     run(ad.handle(callback(1, "w:0:m:pending:all:0", "m2")))
     assert len(api.of("POST")) == 2
     assert [call[2]["message_id"] for call in api.of("PUT")] == ["m2"]
@@ -288,11 +287,44 @@ def test_bulk_clear_requires_admin_and_only_discards_the_confirmed_revisions(run
 
 
 
-def test_archiving_waits_for_terminal_card_cleanup(runtime, monkeypatch):
+def test_cancel_command_invalidates_bulk_confirmation_in_management_panel(runtime, monkeypatch):
+    ad, _ = runtime
+    seed_service_only()
+    space = spaces.get(create(ad)["id"])
+    draft(space.db, 1, "На проверке", 1)
+    api = Api()
+    connect(monkeypatch, api, [ad])
+    core.db.execute("DELETE FROM max_ui")
+    core.db.commit()
+
+    async def scenario():
+        await ad.handle(callback(1, "w:0:m:pending:all:clear"))
+        prompt = ad._ui("review-inbox:1")["menu"]
+        confirm = next(b["payload"] for b in buttons(api.messages[prompt]) if b["text"] == "Да, удалить все")
+        await ad.on_message({"sender": {"user_id": 1}, "body": {"text": "/cancel"}})
+        assert api.of("POST")[-1][3]["text"] == "Управление ботом"
+        await ad.handle(callback(1, confirm, prompt))
+        assert "Подтверждение устарело" in api.messages[prompt]["text"]
+        assert space.db.execute("SELECT status FROM drafts WHERE id=1").fetchone()[0] == "pending"
+
+    try:
+        run(scenario())
+    finally:
+        ad._ui_set("review-inbox:1", menu=None)
+
+
+@pytest.mark.parametrize("old_revision", [False, True])
+def test_archiving_waits_for_terminal_card_cleanup(runtime, monkeypatch, old_revision):
     ad, _ = runtime
     child = spaces.get(create(ad)["id"])
     own = child.memory["ADAPTERS"]["max"]
-    api = ReviewApi()
+    class ArchiveApi(ReviewApi):
+        async def handler(self, request):
+            if old_revision and request.method == "DELETE" and request.url.params.get("message_id") == "m1":
+                return httpx.Response(403, json={"success": False})
+            return await super().handler(request)
+
+    api = ArchiveApi()
     connect(monkeypatch, api, [ad, own])
     draft(child.db, 1, "Черновик команды", 1)
 
@@ -304,12 +336,22 @@ def test_archiving_waits_for_terminal_card_cleanup(runtime, monkeypatch):
     async def scenario():
         with spaces.enter(child):
             await own.send_for_approval("1", 1, None, "Черновик для проверки")
+            if old_revision:
+                core._set(1, attempts=2)
+                await own.send_for_approval("1", 1, None, "Новый вариант")
+                # Existing ordinary deletion might otherwise sleep for hours.
+                core.db.execute("UPDATE max_ui_cleanup SET next_try=9999999999 WHERE op='delete' AND mid='m1'")
+                core.db.commit()
             card = f"m{api.n}"
             core._set(1, status="deleted")
         assert "ещё убирает закрытые карточки" in await archive()
         assert child.id in spaces.OPEN and card in api.messages
         with spaces.enter(child):
             await own.cleanup_stale_buttons()
+            if old_revision:
+                assert "m1" in api.messages
+                await own.cleanup_stale_buttons()
+                assert not any(b["payload"].startswith(f"w:{child.id}:d:") for b in buttons(api.messages["m1"]))
         assert card not in api.messages
         assert "перемещено в архив" in await archive()
         assert child.id not in spaces.OPEN

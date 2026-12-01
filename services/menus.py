@@ -575,8 +575,9 @@ async def on_text(adapter: core.Adapter, user_id, text: str) -> bool:
     True = сообщение обработано."""
     uid, t = str(user_id), text.strip()
     cmd = t.split(maxsplit=1)[0].split("@")[0].lower() if t.startswith("/") else ""
-    if cmd == "/status":
+    if cmd in ("/cancel", "/status"):
         spaces.clear_review_confirmation(uid)
+    if cmd == "/status":
         if not core.is_member(adapter, uid):
             return False
         message, rows = await status_view(adapter, uid)
