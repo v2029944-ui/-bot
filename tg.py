@@ -70,6 +70,14 @@ class Telegram(core.Adapter):
         self.channel = channel
         self.admins, self.approvers, self.allowed = [], [], set()
 
+    async def resolve_channel_id(self, channel: str) -> str:
+        try:
+            async with asyncio.timeout(5):
+                chat = await self.bot.get_chat(channel)
+        except (AiogramError, TimeoutError) as exc:
+            raise ValueError(f"Не удалось определить ID канала Telegram {channel}. Проверьте адрес и доступ бота.") from exc
+        return str(chat.id)
+
     async def check_channel(self, channel: str) -> str:
         target = channel.removeprefix("user:")
         chat_id = int(target) if configuration.chat_id(target) else target

@@ -739,6 +739,50 @@ def validate_settings(values, sid, before):
                                  "Выберите другую группу или сначала измените группу в этом пространстве.")
 
 
+def _other_telegram_channels(sid):
+    channels = {row["id"]: row["tg_channel"] for row in root().db.execute(
+        "SELECT id,tg_channel FROM workspaces WHERE tg_channel IS NOT NULL") if row["id"] != sid}
+    primary = root().adapters.get("tg")
+    if sid != 0 and not management_only() and primary:
+        channels[0] = str(primary.channel)
+    return channels
+
+
+async def _unique_telegram_channel(channel, sid):
+    """Resolve a new alias and compare it with both numeric and legacy addresses."""
+    import os
+
+    from aiogram.utils.token import TokenValidationError
+
+    from tg import Telegram
+
+    others = _other_telegram_channels(sid)
+    aliases = {address for address in (channel, *others.values()) if address.startswith("@")}
+    resolved: dict[str, str] = {}
+    if aliases:
+        try:
+            telegram = Telegram(os.getenv("TG_TOKEN", "").strip(), channel)
+        except TokenValidationError as exc:
+            raise ValueError("Для проверки адресов Telegram задайте корректный TG_TOKEN в .env.") from exc
+        try:
+            addresses = sorted(aliases)
+            ids = await asyncio.gather(*(telegram.resolve_channel_id(address) for address in addresses),
+                                       return_exceptions=True)
+            for address, chat_id in zip(addresses, ids):
+                if isinstance(chat_id, BaseException):
+                    raise chat_id
+                resolved[address] = chat_id
+        finally:
+            await telegram.bot.session.close()
+        if others != _other_telegram_channels(sid):
+            raise ValueError("Каналы пространств изменились во время проверки. Повторите действие.")
+    channel_id = resolved.get(channel, channel)
+    for other_sid, address in others.items():
+        if channel_id == resolved.get(address, address):
+            raise ValueError(f"Группа Telegram уже используется в пространстве №{other_sid}. Выберите другую группу.")
+    return channel_id
+
+
 def settings_values(row):
     return [row[field] for field in FIELDS]
 
@@ -874,13 +918,23 @@ async def settings_save(adapter, uid, payload):
     if not saved or saved.get("payload") != payload:
         return "Подтверждение устарело. Откройте настройки пространства заново.", None
     state.pop(key)  # consume before any network operation
-    sid, values = saved["sid"], saved["values"]
+    sid, values = saved["sid"], saved["values"][:]
     row = settings_record(sid)
     before = saved["before"]
     if not row or settings_values(row) != before:
         return "Настройки уже изменились. Откройте пространство заново.", None
     if update_in_progress():
         return "Обновление ещё проверяется. Повторите изменение через пару минут.", None
+    if values[3] and values[3] != (before[3] or "").lower():
+        try:
+            values[3] = await _unique_telegram_channel(values[3], sid)
+        except ValueError as exc:
+            return core.err(exc), None
+        row = settings_record(sid)
+        if not row or settings_values(row) != before:
+            return "Настройки уже изменились. Откройте пространство заново.", None
+        if update_in_progress():
+            return "Обновление ещё проверяется. Повторите изменение через пару минут.", None
     space = get(sid) if sid else root_context()
     # Validate again: another workspace or the root settings may have changed since the prompt.
     try:
@@ -985,6 +1039,13 @@ async def settings_menu(adapter, uid, payload, parts):
         maximum, telegram = await asyncio.gather(
             adapter.check_channel(row["max_channel"]), check_telegram_channel(sid, row["tg_channel"]),
         )
+        others = _other_telegram_channels(sid)
+        if row["tg_channel"] and others and any(
+                address.startswith("@") for address in (row["tg_channel"], *others.values())):
+            try:
+                await _unique_telegram_channel(row["tg_channel"], sid)
+            except ValueError as exc:
+                telegram += f"\n{core.err(exc)}"
         current = settings_record(sid)
         if not current or settings_values(current) != settings_values(row) or (not sid and management_only()):
             return "Пространство изменилось. Откройте актуальную карточку и повторите проверку.", None
@@ -1092,6 +1153,14 @@ async def apply_lifecycle(saved):
     else:
         try:
             values = parse_settings("\n".join(value or "-" for value in settings_values(row)), sid)
+            if values[3]:
+                values[3] = await _unique_telegram_channel(values[3], sid)
+                current = archived_record(sid)
+                if not current or settings_values(current) != saved["before"]:
+                    return "Пространство уже изменилось. Откройте его заново.", None
+                if update_in_progress():
+                    return "Обновление ещё проверяется. Повторите действие через пару минут.", None
+                validate_settings(values, sid, None)
         except ValueError as exc:
             return core.err(exc), None
         try:
@@ -1176,7 +1245,19 @@ async def create_input(adapter, uid, text):
         await adapter.notify(uid, "Обновление ещё проверяется. Повторите создание пространства через пару минут.")
         return True
     existing = root().db.execute("SELECT * FROM workspaces WHERE owner=?", (parts[1],)).fetchone()
-    if existing and existing["state"] == "failed" and list(existing[k] for k in ("name", "owner", "max_channel", "tg_channel")) == parts:
+    if parts[3]:
+        retry = existing and existing["state"] == "failed" and settings_values(existing)[:3] == parts[:3]
+        try:
+            parts[3] = await _unique_telegram_channel(parts[3], existing["id"] if retry else None)
+            validate_settings(parts, None, None)
+        except ValueError as exc:
+            await adapter.notify(uid, core.err(exc))
+            return True
+        if update_in_progress():
+            await adapter.notify(uid, "Обновление ещё проверяется. Повторите создание пространства через пару минут.")
+            return True
+        existing = root().db.execute("SELECT * FROM workspaces WHERE owner=?", (parts[1],)).fetchone()
+    if existing and existing["state"] == "failed" and settings_values(existing) == parts:
         sid = existing["id"]
     else:
         try:
