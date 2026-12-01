@@ -537,6 +537,9 @@ async def route_update(adapter, update):
             _, number, payload = payload.split(":", 2)
             sid = int(number)
             update = {**update, "callback": {**cb, "payload": payload}}
+        if payload.startswith("d:source:"):
+            await adapter.on_callback(update["callback"])
+            return True
         uid = str(cb["user"]["user_id"])
         if is_team_choice(payload):
             await adapter.reject_participant_callback(

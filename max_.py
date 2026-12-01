@@ -1350,11 +1350,12 @@ class Max(core.Adapter):
                     raise core.BadImage(f"Файл больше {limit // 1024 // 1024} МБ")
         return bytes(buf)
 
-    async def answer_callback(self, cb):
+    async def answer_callback(self, cb, *, notification="Работаю…"):
         uid = cb["user"]["user_id"]
+        body = {"notification": notification} if notification else {}
         try:
             await self.call("POST", "/answers", params={"callback_id": cb["callback_id"]},
-                            json={"notification": "Работаю…"}, _rate_key=f"user:{uid}")
+                            json=body, _rate_key=f"user:{uid}")
         except Exception:  # ответ на нажатие не критичен (например, он устарел)
             log.warning("callback answer failed", exc_info=True)
     async def reject_participant_callback(self, cb, text=None):
@@ -1371,6 +1372,9 @@ class Max(core.Adapter):
     async def on_callback(self, cb: dict):
         uid = cb["user"]["user_id"]
         payload = cb.get("payload")
+        if isinstance(payload, str) and payload.startswith("d:source:"):
+            await self.answer_callback(cb, notification=None)
+            return
         if isinstance(payload, str) and payload and not core.is_admin(self, uid):
             await self.reject_participant_callback(cb)
             return
