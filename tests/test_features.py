@@ -152,18 +152,17 @@ def test_show_button_resends_draft(tg, llm, png, window):
     assert len(tg.sent("approval")) == before + 1 and last[1] == "2" and last[2] == did
 
 
-def test_reminder_respects_off_window_and_published(tg, llm, png, monkeypatch):
+def test_reminder_works_at_night_and_skips_published(tg, llm, png, monkeypatch):
     did = new_draft(tg, llm, png)
     age_draft(did, 5)
     monkeypatch.setenv("NOTIFY_TZ", "UTC")
     monkeypatch.setenv("NOTIFY_HOURS", "9-20")
     monkeypatch.setenv("NOTIFY_DAYS", "1-7")
     night = 1_800_000_000 - (1_800_000_000 % 86400) + 3 * 3600  # 03:00 UTC
-    assert run(core.remind_once(now=night)) == 0
-    monkeypatch.setenv("NOTIFY_HOURS", "0-24")
-    monkeypatch.setenv("NOTIFY_DAYS", "1-7")
+    assert run(core.remind_once(now=night)) == 1
+    core._set(did, reminded=0)
     monkeypatch.setenv("REMIND_AFTER_MIN", "0")
-    assert run(core.remind_once()) == 0  # выключено
+    assert run(core.remind_once(now=night)) == 0  # выключено
     monkeypatch.setenv("REMIND_AFTER_MIN", "180")
     run(core.on_action(tg, "1", "okyes", did, 1))
     assert run(core.remind_once()) == 0  # опубликованный не напоминаем

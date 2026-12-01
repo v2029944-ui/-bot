@@ -792,13 +792,8 @@ def settings_card(sid):
     if not row:
         return "Пространство не найдено.", None
     buttons = [[("✏️ Изменить настройки", f"m:space_fields:{sid}")]]
-    if sid or not management_only():
-        buttons.append([("Проверить каналы", f"m:space_check:{sid}")])
     if (sid and row["state"] == "ready") or (not sid and not management_only()):
-        buttons.extend([
-            [("👥 Люди", f"w:{sid}:m:people"), ("⚙️ Настройки постов", f"w:{sid}:m:post_settings")],
-            [("🔔 Уведомления", f"w:{sid}:m:notif")],
-        ])
+        buttons.append([("👥 Люди", f"w:{sid}:m:people"), ("⚙️ Настройки постов", f"w:{sid}:m:post_settings")])
     if sid and row["state"] == "ready":
         buttons.append([("🗃 Архивировать пространство", f"m:space_archive:{sid}")])
     buttons.append([("← Команды и люди", "m:spaces")])
@@ -806,7 +801,7 @@ def settings_card(sid):
             f"Группа MAX: {row['max_channel']}\nГруппа Telegram: {row['tg_channel'] or 'не подключена'}", buttons)
 
 
-async def check_telegram_channel(sid, channel):
+async def check_telegram_channel(sid: int, channel: str | None) -> tuple[str, int | None]:
     import os
 
     from aiogram.utils.token import TokenValidationError
@@ -814,7 +809,7 @@ async def check_telegram_channel(sid, channel):
     from tg import Telegram
 
     if not channel:
-        return "Telegram: не подключён."
+        return "Telegram: не подключён.", None
     space = OPEN.get(sid)
     telegram = (space.memory["ADAPTERS"] if space else root().adapters).get("tg")
     if isinstance(telegram, Telegram):
@@ -822,15 +817,106 @@ async def check_telegram_channel(sid, channel):
 
     token = os.getenv("TG_TOKEN", "").strip()
     if not token:
-        return "Telegram: для проверки нужен TG_TOKEN."
+        return "Telegram: для проверки нужен TG_TOKEN.", None
     try:
         telegram = Telegram(token, channel)
     except TokenValidationError:
-        return "Telegram: TG_TOKEN задан в неверном формате."
+        return "Telegram: TG_TOKEN задан в неверном формате.", None
     try:
         return await telegram.check_channel(channel)
     finally:
         await telegram.bot.session.close()
+
+
+def _channel_workspaces():
+    rows = [tuple(row) for row in root().db.execute(
+        "SELECT id,name,max_channel,tg_channel FROM workspaces ORDER BY id")]
+    if not management_only():
+        row = settings_record(0)
+        rows.insert(0, (0, row["name"], row["max_channel"], row["tg_channel"]))
+    return rows
+
+
+async def channels_menu(adapter, uid, parts):
+    import secrets
+    from collections import defaultdict
+
+    import core
+    import resources
+
+    if not INSTALLED or not core.is_global_admin(adapter, uid):
+        return "⛔ Все каналы проверяет главный администратор в разделе «Обслуживание».", None
+    controls = [[("🔄 Проверить каналы", "m:channels")], [("← Обслуживание", "m:service")]]
+    state = dialog_state.PendingMap(root().db, "channel_report")
+    key = ("max", str(uid))
+    saved: dict[str, Any] | None
+    if len(parts) == 2:
+        async with resources.slot("channel_check", 1):
+            workspaces = _channel_workspaces()
+            if not workspaces:
+                state.pop(key, None)
+                return "Нет рабочих пространств с каналами для проверки.", controls
+            limit = asyncio.Semaphore(4)
+
+            async def check(sid: int, name: str, maximum: str, telegram: str | None):
+                max_result: str | BaseException
+                tg_result: tuple[str, int | None] | BaseException
+                async with limit:
+                    max_result, tg_result = await asyncio.gather(
+                        adapter.check_channel(maximum), check_telegram_channel(sid, telegram), return_exceptions=True)
+                for result in (max_result, tg_result):
+                    if isinstance(result, BaseException) and not isinstance(result, Exception):
+                        raise result
+                if isinstance(max_result, BaseException):
+                    core.log.warning("Не удалось проверить канал MAX пространства %s", sid, exc_info=max_result)
+                    max_result = "MAX: не удалось проверить канал."
+                if isinstance(tg_result, BaseException):
+                    core.log.warning("Не удалось проверить канал Telegram пространства %s", sid, exc_info=tg_result)
+                    tg_result = "Telegram: не удалось проверить канал.", None
+                tg_text, tg_id = tg_result
+                if tg_id is None and telegram and configuration.chat_id(telegram):
+                    tg_id = int(telegram)
+                return f"№{sid} · {' '.join(name.split())[:80]}\n{max_result}\n{tg_text}", tg_id
+
+            checked = await asyncio.gather(*(check(*workspace) for workspace in workspaces))
+            if workspaces != _channel_workspaces():
+                state.pop(key, None)
+                return "Состав пространств или каналы изменились во время проверки. Запустите её ещё раз.", controls
+            teams_by_chat: dict[int | None, list[int]] = defaultdict(list)
+            for (sid, *_), (_, chat_id) in zip(workspaces, checked):
+                if chat_id is not None:
+                    teams_by_chat[chat_id].append(sid)
+            pages: list[str] = []
+            for (sid, *_), (report, chat_id) in zip(workspaces, checked):
+                teams = teams_by_chat[chat_id]
+                if len(teams) > 1:
+                    others = ", ".join(f"№{other}" for other in teams if other != sid)
+                    report += f"\n⚠️ Группа Telegram уже используется в пространстве {others[:300]}."
+                joined = f"{pages[-1]}\n\n{report}" if pages else report
+                if pages and len(joined.encode("utf-16-le")) // 2 <= 3800:
+                    pages[-1] = joined
+                else:
+                    pages.append(report)
+            saved = {"token": secrets.token_urlsafe(8), "count": len(workspaces), "pages": pages}
+            state[key] = saved
+        page = 0
+    else:
+        saved = state.get(key)
+        if (len(parts) != 4 or not saved or parts[2] != saved["token"]
+                or not parts[3].isascii() or not parts[3].isdecimal() or len(parts[3]) > 8):
+            return "Отчёт устарел. Запустите проверку каналов ещё раз.", controls
+        page = min(int(parts[3]), len(saved["pages"]) - 1)
+
+    pages = saved["pages"]
+    nav = []
+    if page:
+        nav.append(("← Назад", f"m:channels:{saved['token']}:{page - 1}"))
+    if page + 1 < len(pages):
+        nav.append(("Далее →", f"m:channels:{saved['token']}:{page + 1}"))
+    text = f"Проверка каналов · пространств: {saved['count']}"
+    if len(pages) > 1:
+        text += f" · страница {page + 1} из {len(pages)}"
+    return f"{text}\n\n{pages[page]}", ([nav] if nav else []) + controls
 
 
 def update_in_progress():
@@ -1033,24 +1119,6 @@ async def settings_menu(adapter, uid, payload, parts):
     row = settings_record(sid)
     if not row:
         return "Пространство не найдено.", None
-    if parts[1] == "space_check":
-        if len(parts) != 3:
-            return "Пространство не найдено.", None
-        maximum, telegram = await asyncio.gather(
-            adapter.check_channel(row["max_channel"]), check_telegram_channel(sid, row["tg_channel"]),
-        )
-        others = _other_telegram_channels(sid)
-        if row["tg_channel"] and others and any(
-                address.startswith("@") for address in (row["tg_channel"], *others.values())):
-            try:
-                await _unique_telegram_channel(row["tg_channel"], sid)
-            except ValueError as exc:
-                telegram += f"\n{core.err(exc)}"
-        current = settings_record(sid)
-        if not current or settings_values(current) != settings_values(row) or (not sid and management_only()):
-            return "Пространство изменилось. Откройте актуальную карточку и повторите проверку.", None
-        return (f"Каналы пространства №{sid} · {row['name']}\n\n{maximum}\n\n{telegram}",
-                [[("← К пространству", f"m:space:{sid}")]])
     if parts[1] == "space_fields":
         rows = [[(label, f"m:space_edit:{sid}:{field}")] for field, label in FIELD_LABELS.items()]
         return f"Что изменить в «{row['name']}»?", rows + [[("← К пространству", f"m:space:{sid}")]]

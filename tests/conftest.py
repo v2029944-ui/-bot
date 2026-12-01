@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 REAL_SLEEP = asyncio.sleep
-LEGACY_ENV_SETTINGS = ("MAX_APPROVERS", "APPROVAL_PLATFORM", "PUBLISH_TO_ALL")
+LEGACY_ENV_SETTINGS = ("MAX_APPROVERS", "APPROVAL_PLATFORM", "PUBLISH_TO_ALL", "NOTIFY_HOURS", "NOTIFY_DAYS", "NOTIFY_DEFAULT")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -116,7 +116,6 @@ def clean_state(monkeypatch):
     for k in _settings_names():
         if k != "DATA_DIR":
             monkeypatch.delenv(k, raising=False)
-    monkeypatch.setenv("NOTIFY_DEFAULT", "normal")
     for k in ("EMPLOYEE_NOTIFY", "EMPLOYEE_CONFIRM", "PUBLISH_TO_ALL", "APPROVAL_PLATFORM",
               "RATE_LIMIT_PER_HOUR", "ALERT_THROTTLE_SEC", "LLM_VISION"):
         monkeypatch.delenv(k, raising=False)

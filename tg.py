@@ -78,7 +78,7 @@ class Telegram(core.Adapter):
             raise ValueError(f"Не удалось определить ID канала Telegram {channel}. Проверьте адрес и доступ бота.") from exc
         return str(chat.id)
 
-    async def check_channel(self, channel: str) -> str:
+    async def check_channel(self, channel: str) -> tuple[str, int | None]:
         target = channel.removeprefix("user:")
         chat_id = int(target) if configuration.chat_id(target) else target
         try:
@@ -95,16 +95,16 @@ class Telegram(core.Adapter):
                 detail = "чат не найден в Telegram."
             else:
                 detail = "не удалось получить сведения о чате."
-            return f"Telegram ({channel}): {detail}"
+            return f"Telegram ({channel}): {detail}", None
         title = " ".join((chat.title or chat.first_name or "").split())[:200] or "без названия"
         report = f"Telegram: «{title}» (ID {chat.id})"
         if chat.type == ChatType.PRIVATE:
-            return f"{report}\nTelegram не сообщает права отправки в личный чат."
+            return f"{report}\nTelegram не сообщает права отправки в личный чат.", chat.id
         try:
             async with asyncio.timeout(5):
                 member = await self.bot.get_chat_member(chat.id, self.bot.id)
         except (AiogramError, TimeoutError):
-            return f"{report}\nНе удалось проверить права бота."
+            return f"{report}\nНе удалось проверить права бота.", chat.id
 
         if isinstance(member, ChatMemberOwner):
             rights = "бот — владелец чата."
@@ -127,7 +127,7 @@ class Telegram(core.Adapter):
                 )) + "."
             else:
                 rights = "Telegram не сообщил права отправки."
-        return f"{report}\nПрава бота: {rights}"
+        return f"{report}\nПрава бота: {rights}", chat.id
 
     async def _send(self, chat, photo, post, kb=None, track=False, silent=False, video=None):
         # видео уходит самим файлом (до 50 МБ), а не картинкой-превью
