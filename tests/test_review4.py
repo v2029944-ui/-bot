@@ -137,59 +137,14 @@ def test_housekeeping_removes_only_real_orphans(tg, llm, png):
     fresh_orphan.unlink()
 
 
-# ---------- 6. настройки времени ----------
-def test_overnight_window_and_bad_values(monkeypatch):
+def test_startup_ignores_legacy_schedule_and_checks_display_timezone(monkeypatch):
+    monkeypatch.setenv("NOTIFY_HOURS", "20-20")
+    monkeypatch.setenv("NOTIFY_DAYS", "1-8")
+    monkeypatch.setenv("NOTIFY_DEFAULT", "всегда")
     monkeypatch.setenv("NOTIFY_TZ", "UTC")
-    monkeypatch.setenv("NOTIFY_DAYS", "1-7")
-    monkeypatch.setenv("NOTIFY_HOURS", "20-6")
-    def at(h):
-        return __import__("datetime").datetime(2026, 11, 3, h, 0, tzinfo=__import__("datetime").timezone.utc).timestamp()
-    assert ops.in_window(at(23)) and ops.in_window(at(3)) and not ops.in_window(at(12))
-    assert "20:00–06:00" in ops.window_text()
     assert ops.config_problem() is None
-    for hours in ("25-3", "10-10", "abc", "10"):
-        monkeypatch.setenv("NOTIFY_HOURS", hours)
-        assert "NOTIFY_HOURS" in ops.config_problem(), hours
-    monkeypatch.setenv("NOTIFY_HOURS", "10-18")
-    for days in ("1-8", "0-5", "x"):
-        monkeypatch.setenv("NOTIFY_DAYS", days)
-        assert "NOTIFY_DAYS" in ops.config_problem(), days
-    monkeypatch.setenv("NOTIFY_DAYS", "1-5")
     monkeypatch.setenv("NOTIFY_TZ", "Mars/Olympus")
     assert "NOTIFY_TZ" in ops.config_problem()
-    monkeypatch.setenv("NOTIFY_TZ", "UTC")
-    monkeypatch.setenv("NOTIFY_DEFAULT", "всегда")
-    assert "NOTIFY_DEFAULT" in ops.config_problem()
-
-
-def test_bad_days_setting_does_not_break_notifications_menu(tg, monkeypatch):
-    monkeypatch.setenv("NOTIFY_DAYS", "1-8")
-    text, rows = ops.notif_view(tg, "1")  # раньше: IndexError
-    assert "Рабочие часы" in text and len(rows) == 4
-
-
-def test_bot_refuses_to_start_with_bad_notify_hours(monkeypatch):
-    import main
-    monkeypatch.setattr(core, "PROVIDER", "openai")
-    for k, v in {"TG_TOKEN": "123456:ABCDEF", "TG_CHANNEL": "-1", "TG_APPROVERS": "1", "LLM_API_KEY": "k",
-                 "LLM_BASE_URL": "http://x", "NOTIFY_HOURS": "20-20"}.items():
-        monkeypatch.setenv(k, v)
-    with pytest.raises(SystemExit, match="NOTIFY_HOURS"):
-        run(main.main())
-
-
-def test_defer_draft_is_not_lost_when_window_never_opens_with_valid_config(tg, llm, png, monkeypatch):
-    tg.admins = ["1"]
-    monkeypatch.setenv("NOTIFY_HOURS", "20-6")
-    monkeypatch.setenv("NOTIFY_DAYS", "1-7")
-    monkeypatch.setenv("NOTIFY_TZ", "UTC")
-    ops.set_mode(tg, "1", "defer")
-    now = __import__("datetime").datetime(2026, 11, 3, 12, 0, tzinfo=__import__("datetime").timezone.utc).timestamp()
-    monkeypatch.setattr(time, "time", lambda: now)
-    run(core.submit(tg, "9", "Анна", "Заменили масло и фильтры", png))
-    assert run(ops.flush_deferred()) == 0  # днём окно закрыто
-    monkeypatch.setattr(time, "time", lambda: now + 11 * 3600)  # 23:00
-    assert run(ops.flush_deferred()) == 1
 
 
 # ---------- 7. лимит пикселей ----------

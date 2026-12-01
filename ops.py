@@ -1,11 +1,11 @@
-"""Управление ботом: уведомления по расписанию (у каждого свой режим), обновление с GitHub."""
+"""Управление ботом: доставка черновиков, обновление с GitHub."""
 import asyncio
 import json
 import os
 import re
 import signal
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -38,16 +38,7 @@ def set_setting(key: str, value: str):
     core.db.commit()
 
 
-# ---------- Уведомления: окно рабочего времени и режим каждого человека ----------
-MODES = {
-    "normal": "🔔 Всегда со звуком",
-    "silent": "🔕 Вне рабочих часов — без звука",
-    "defer": "⏳ Вне рабочих часов — отложить",
-    "muted": "🔇 Мут — всегда без звука",
-}
-DAY_NAMES = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
-
-
+# ---------- Часовой пояс и очередь доставки ----------
 def _tz():
     name = core.env("NOTIFY_TZ", "Asia/Yekaterinburg")
     try:
@@ -57,130 +48,19 @@ def _tz():
         return timezone(timedelta(hours=5))  # Екатеринбург
 
 
-def _parse_hours(raw: str) -> tuple[int, int]:
-    a, b = (int(x) for x in raw.split("-"))
-    if not (0 <= a <= 24 and 0 <= b <= 24 and a != b) or (a, b) == (24, 0):
-        raise ValueError(raw)
-    return a, b
-
-
-def _hours() -> tuple[int, int]:
-    """Часы рабочего окна «начало-конец». Если начало больше конца (20-6), окно переходит через полночь.
-    Неверное значение = окно весь день (а main при запуске сообщит об ошибке в настройке)."""
-    try:
-        return _parse_hours(core.env("NOTIFY_HOURS", "10-18"))
-    except ValueError:
-        return 0, 24
-
-
-def _parse_days(raw: str) -> set[int]:
-    """«1-5», «1,3,5», «6-2» (через воскресенье: сб, вс, пн, вт). Бросает ValueError на неверном значении."""
-    out: set[int] = set()
-    for part in raw.split(","):
-        if "-" in part:
-            a, b = (int(x) for x in part.split("-"))
-            if not (1 <= a <= 7 and 1 <= b <= 7):
-                raise ValueError(part)
-            out |= set(range(a, b + 1)) if a <= b else set(range(a, 8)) | set(range(1, b + 1))
-        else:
-            out.add(int(part))
-    if not out or any(not 1 <= d <= 7 for d in out):
-        raise ValueError(raw)
-    return out
-
-
-def _days() -> set[int]:
-    try:
-        return _parse_days(core.env("NOTIFY_DAYS", "1-5"))  # 1 = понедельник … 7 = воскресенье
-    except ValueError:
-        return set(range(1, 8))
-
-
 def config_problem() -> str | None:
-    """Проверка настроек времени при запуске: ошибка видна сразу, а не как «черновики не приходят»."""
+    """Проверка конфигурации при запуске."""
     if problem := configuration.validate():
         return problem
     if core.env("MATERIAL_WORKERS", "2") not in ("1", "2"):
         return "MATERIAL_WORKERS: укажите 1 или 2 обработчика материалов."
-    raw_h = core.env("NOTIFY_HOURS", "10-18")
-    try:
-        _parse_hours(raw_h)
-    except ValueError:
-        return f"NOTIFY_HOURS={raw_h}: нужны часы вида 10-18 (числа от 0 до 24, начало не равно концу)."
-    raw_d = core.env("NOTIFY_DAYS", "1-5")
-    try:
-        _parse_days(raw_d)
-    except ValueError:
-        return f"NOTIFY_DAYS={raw_d}: дни недели числами от 1 (понедельник) до 7, например 1-5 или 1,3,5."
     name = core.env("NOTIFY_TZ", "Asia/Yekaterinburg")
     try:
         from zoneinfo import ZoneInfo
         ZoneInfo(name)
     except Exception:
         return f"NOTIFY_TZ={name}: неизвестный часовой пояс (пример: Asia/Yekaterinburg, Europe/Moscow)."
-    if core.env("NOTIFY_DEFAULT", "silent") not in MODES:
-        return f"NOTIFY_DEFAULT={os.getenv('NOTIFY_DEFAULT')}: допустимо {', '.join(MODES)}."
     return None
-
-
-def in_window(now: float | None = None) -> bool:
-    dt = datetime.fromtimestamp(time.time() if now is None else now, _tz())
-    a, b = _hours()
-    inside = (a <= dt.hour < b) if a < b else (dt.hour >= a or dt.hour < b)  # 20-6: вечер и ночь
-    # After midnight an overnight shift still belongs to its starting weekday.
-    day = dt - timedelta(days=1) if a > b and dt.hour < b else dt
-    return day.isoweekday() in _days() and inside
-
-
-def window_text() -> str:
-    days = sorted(_days())
-    a, b = _hours()
-    if days == list(range(days[0], days[-1] + 1)) and len(days) > 1:
-        d = f"{DAY_NAMES[days[0] - 1]}–{DAY_NAMES[days[-1] - 1]}"
-    else:
-        d = ", ".join(DAY_NAMES[x - 1] for x in days)
-    return f"{d}, {a:02d}:00–{b:02d}:00 ({core.env('NOTIFY_TZ', 'Asia/Yekaterinburg')})"
-
-
-def default_mode() -> str:
-    v = core.env("NOTIFY_DEFAULT", "silent")
-    return v if v in MODES else "silent"
-
-
-def get_mode(adapter, uid) -> str:
-    r = core.db.execute("SELECT value FROM prefs WHERE platform=? AND uid=? AND key='notify_mode'",
-                        (adapter.name, str(uid))).fetchone()
-    return r["value"] if r and r["value"] in MODES else default_mode()
-
-
-def set_mode(adapter, uid, mode: str):
-    core.db.execute("INSERT OR REPLACE INTO prefs(platform,uid,key,value) VALUES(?,?,'notify_mode',?)",
-                    (adapter.name, str(uid), mode))
-    core.db.commit()
-
-
-def delivery_for(adapter, uid, now: float | None = None) -> str:
-    """Как доставить человеку сообщение сейчас: normal (со звуком) / silent (без звука) / defer (придержать)."""
-    mode = get_mode(adapter, uid)
-    if mode == "normal":
-        return "normal"
-    if mode == "muted":
-        return "silent"
-    if in_window(now):
-        return "normal"
-    return "silent" if mode == "silent" else "defer"
-
-
-def notif_view(adapter, uid, saved: bool = False) -> tuple[str, list]:
-    mode = get_mode(adapter, uid)
-    text = (("✅ Сохранено.\n\n" if saved else "") + f"🔔 Уведомления\n\nСейчас: {MODES[mode]}\n"
-            f"Рабочие часы: {window_text()}\n\n"
-            "• Без звука — сообщения приходят сразу, но тихо.\n"
-            "• Отложить — черновики придут, когда начнётся рабочее время.\n"
-            "• Мут — всегда без звука.\n"
-            "Ошибки бота и ответы на ваши нажатия приходят как обычно.")
-    rows = [[(("✓ " if m == mode else "") + label, f"m:nset:{m}")] for m, label in MODES.items()]
-    return text, rows
 
 
 def enqueue(adapter, uid, did: int):
@@ -189,17 +69,12 @@ def enqueue(adapter, uid, did: int):
     core.db.commit()
 
 
-async def flush_deferred(now: float | None = None, adapter=None, uid=None) -> int:
-    """Доставляем придержанные черновики тем, у кого уже началось рабочее время (или сменился режим).
-    Запись удаляется только когда черновик закончил жизнь; пока он публикуется или пересоздаётся — ждём."""
-    now = now or time.time()
-    args: tuple[Any, ...] = ()
-    sql = "SELECT * FROM deferred"
-    if adapter is not None and uid is not None:
-        sql, args = sql + " WHERE platform=? AND uid=?", (adapter.name, str(uid))
+async def flush_deferred(now: float | None = None) -> int:
+    """Повторяем доставку черновиков, в том числе оставшихся в старом режиме «Отложить»."""
+    now = time.time() if now is None else now
     # Legacy deliveries may target authors or revoked administrators. Reassign them
     # before reading the batch so current administrators receive them in this pass.
-    for r in core.db.execute(sql, args).fetchall():
+    for r in core.db.execute("SELECT * FROM deferred").fetchall():
         ad, d = core.ADAPTERS.get(r["platform"]), core.get(r["did"])
         if ad and d and d["status"] == "pending" and r["uid"] not in core.draft_recipients(d, ad):
             core.db.execute("DELETE FROM deferred WHERE platform=? AND uid=? AND did=?", (r["platform"], r["uid"], r["did"]))
@@ -207,7 +82,7 @@ async def flush_deferred(now: float | None = None, adapter=None, uid=None) -> in
                 enqueue(ad, recipient, d["id"])
             core.db.commit()
     done = 0
-    for r in core.db.execute(sql, args).fetchall():
+    for r in core.db.execute("SELECT * FROM deferred").fetchall():
         ad, d = core.ADAPTERS.get(r["platform"]), core.get(r["did"])
         key = (r["platform"], r["uid"], r["did"])
         if ad is None or not d or d["status"] in ("published", "deleted", "expired") or not core.can_manage_draft(ad, r["uid"], d):
@@ -216,9 +91,6 @@ async def flush_deferred(now: float | None = None, adapter=None, uid=None) -> in
             continue
         if d["status"] != "pending":  # publishing/regenerating — состояние временное, вернёмся позже
             continue
-        mode = delivery_for(ad, r["uid"], now)
-        if mode == "defer":
-            continue
         # A durable lease prevents concurrent delivery without deleting its retry record.
         lease = now + 600
         cur = core.db.execute("UPDATE deferred SET lease_until=? WHERE platform=? AND uid=? AND did=? AND COALESCE(lease_until,0)<=?", (lease, *key, now))
@@ -226,7 +98,7 @@ async def flush_deferred(now: float | None = None, adapter=None, uid=None) -> in
         if cur.rowcount != 1:
             continue
         try:
-            kw: dict[str, Any] = {"silent": True} if mode == "silent" else {}
+            kw: dict[str, Any] = {}
             if getattr(ad, "supports_approval_resume", False):
                 kw["resume"] = True
             await ad.send_for_approval(r["uid"], d["id"], d["photo"], d["post"], **kw, **core.media_kw(d))

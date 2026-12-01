@@ -2,14 +2,12 @@
 import asyncio
 import threading
 import time
-from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from conftest import run
 
 import core
-import ops
 import resources
 
 
@@ -26,18 +24,6 @@ def test_old_unfinished_publication_is_not_expired_or_warned(tg, llm, png, mark)
     core._set(did, last_sent=now-6.5*86400)
     assert run(core.warn_expiring_once(now)) == 0
     assert not tg.sent('menu')
-
-
-@pytest.mark.parametrize('day,hour,expected', [
-    (6, 23, True), (7, 2, True), (7, 6, False),  # Friday -> Saturday
-    (8, 23, False), (9, 2, False), (9, 20, True), (10, 2, True),
-])
-def test_overnight_shift_belongs_to_starting_weekday(monkeypatch, day, hour, expected):
-    monkeypatch.setenv('NOTIFY_HOURS', '20-6')
-    monkeypatch.setenv('NOTIFY_DAYS', '1-5')
-    monkeypatch.setenv('NOTIFY_TZ', 'UTC')
-    ts = datetime(2026, 11, day, hour, tzinfo=UTC).timestamp()
-    assert ops.in_window(ts) is expected
 
 
 def test_cancelled_media_keeps_limit_and_discards_created_files(tmp_path):

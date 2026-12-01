@@ -1,4 +1,4 @@
-"""Пауза, уведомления по расписанию, роли, обновление с GitHub, скрипты updater.py и entrypoint.sh."""
+"""Пауза, уведомления, роли, обновление с GitHub, скрипты updater.py и entrypoint.sh."""
 import asyncio
 import json
 import os
@@ -33,132 +33,62 @@ def ts(y, m, d, h, tz_hours=5):
     return datetime(y, m, d, h - tz_hours, 0, tzinfo=UTC).timestamp()
 
 
-# ---------- рабочее окно ----------
-def test_window_weekdays_10_to_18_yekaterinburg(monkeypatch):
-    for k in ("NOTIFY_HOURS", "NOTIFY_DAYS", "NOTIFY_TZ"):
-        monkeypatch.delenv(k, raising=False)
-    mon = (2026, 10, 26)  # понедельник
-    assert ops.in_window(ts(*mon, 10)) and ops.in_window(ts(*mon, 17))
-    assert not ops.in_window(ts(*mon, 9)) and not ops.in_window(ts(*mon, 18))
-    assert not ops.in_window(ts(2026, 10, 24, 12))  # суббота
-    assert not ops.in_window(ts(2026, 10, 25, 12))  # воскресенье
-    assert "пн–пт, 10:00–18:00" in ops.window_text()
+# ---------- уведомления ----------
+def test_legacy_notification_buttons_cannot_change_delivery():
+    adapter = admin_adapter()
+    assert all(action != "m:notif" for row in core.menu_for(adapter, "1") for _, action in row)
+    for payload in ("m:notif", "m:nset:defer", "m:nset:muted"):
+        text, rows = run(core.on_menu(adapter, "1", payload))
+        assert "сразу со звуком" in text
+        assert rows == core.menu_for(adapter, "1")
+        text, rows = run(core.on_menu(adapter, "2", payload))
+        assert text == core.SUBMISSION_HELP and not rows
+    assert not core.db.execute("SELECT 1 FROM prefs WHERE key='notify_mode'").fetchone()
 
 
-def test_window_settings_and_bad_values(monkeypatch):
-    monkeypatch.setenv("NOTIFY_DAYS", "1,3,5")
-    assert ops._days() == {1, 3, 5}
-    monkeypatch.setenv("NOTIFY_HOURS", "мусор")
-    assert ops._hours() == (0, 24)
-
-
-# ---------- режимы уведомлений ----------
-def test_delivery_modes_inside_and_outside_window(monkeypatch):
-    a = admin_adapter()
-    night = ts(2026, 10, 26, 22)
-    noon = ts(2026, 10, 26, 12)
-    ops.set_mode(a, "2", "normal")
-    assert ops.delivery_for(a, "2", night) == "normal"
-    ops.set_mode(a, "2", "silent")
-    assert ops.delivery_for(a, "2", night) == "silent" and ops.delivery_for(a, "2", noon) == "normal"
-    ops.set_mode(a, "2", "defer")
-    assert ops.delivery_for(a, "2", night) == "defer" and ops.delivery_for(a, "2", noon) == "normal"
-    ops.set_mode(a, "2", "muted")
-    assert ops.delivery_for(a, "2", noon) == "silent" and ops.delivery_for(a, "2", night) == "silent"
-
-
-def test_default_mode_comes_from_settings(monkeypatch):
-    a = admin_adapter()
-    monkeypatch.setenv("NOTIFY_DEFAULT", "defer")
-    assert ops.get_mode(a, "2") == "defer"
-    monkeypatch.setenv("NOTIFY_DEFAULT", "что-то")
-    assert ops.get_mode(a, "2") == "silent"
-
-
-def test_admin_can_choose_notification_mode():
-    a = admin_adapter(admins=("1", "2"))
-    text, rows = run(core.on_menu(a, "2", "m:notif"))
-    assert "Уведомления" in text and len(rows) == 4
-    text, rows = run(core.on_menu(a, "2", "m:nset:defer"))
-    assert "Сохранено" in text and ops.get_mode(a, "2") == "defer"
-    assert any(b[0].startswith("✓ ⏳") for r in rows for b in [r[0]])
-    run(core.on_menu(a, "2", "m:nset:мусор"))
-    assert ops.get_mode(a, "2") == "defer"  # неизвестный режим не принимается
-
-
-def test_member_cannot_open_or_change_notification_settings_with_old_buttons():
-    a = admin_adapter()
-    assert core.menu_for(a, "2") == []
-    for payload in ("m:notif", "m:nset:defer"):
-        text, rows = run(core.on_menu(a, "2", payload))
-        assert "администратор" in text and not rows
-    assert ops.get_mode(a, "2") == "normal"
-
-
-def test_draft_goes_silent_outside_hours_and_waits_in_defer_mode(tg, llm, png, monkeypatch):
+@pytest.mark.parametrize("old_mode", ["defer", "muted", "silent"])
+def test_drafts_and_notices_use_sound_outside_legacy_work_hours(tg, llm, png, monkeypatch, old_mode):
     tg.admins = ["1"]
-    monkeypatch.setattr(time, "time", lambda: ts(2026, 10, 26, 22))
-    ops.set_mode(tg, "1", "silent")
-    run(core.submit(tg, "9", "Анна", "Заменили масло", png))
-    assert [o[1] for o in tg.sent("approval")] == ["1"] and tg.sent("silent")
-    ops.set_mode(tg, "1", "defer")
-    did2 = run(core.submit(tg, "9", "Анна", "Заменили фильтр", png))
-    assert core.db.execute("SELECT uid FROM deferred WHERE did=?", (did2,)).fetchone()["uid"] == "1"
-    assert core.get(did2)["status"] == "pending"
-    monkeypatch.setattr(time, "time", lambda: ts(2026, 10, 27, 10))
-    assert run(ops.flush_deferred()) == 1
-    assert [o[1] for o in tg.sent("approval")] == ["1", "1"]
-    assert core.get(did2)["last_sent"] == ts(2026, 10, 27, 10)
+    now = ts(2026, 10, 25, 22)
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setenv("NOTIFY_HOURS", "10-18")
+    monkeypatch.setenv("NOTIFY_DAYS", "1-5")
+    monkeypatch.setenv("NOTIFY_DEFAULT", old_mode)
+    core.db.execute("INSERT INTO prefs VALUES('tg','1','notify_mode',?)", (old_mode,))
+    core.db.commit()
+    did = run(core.submit(tg, "9", "Анна", "Заменили фильтр", png))
+    assert [o[1] for o in tg.sent("approval")] == ["1"]
+    assert not core.db.execute("SELECT 1 FROM deferred").fetchone()
+    core._set(did, last_sent=now - 6.5 * 86400)
+    ops.set_setting("paused", "1")
+    assert run(core.remind_once()) == 1
+    assert run(core.warn_expiring_once()) == 1
+    assert not tg.sent("silent")
 
 
-def test_deferred_draft_is_dropped_if_resolved_and_sent_at_once_when_mode_changes(tg, llm, png, monkeypatch):
-    a = tg
-    a.admins = ["1"]
-    monkeypatch.setattr(time, "time", lambda: ts(2026, 10, 26, 22))
-    ops.set_mode(a, "1", "defer")
-    run(core.submit(a, "9", "Анна", "Заменили масло и фильтры", png))
-    draft_id()
-    run(core.on_menu(a, "1", "m:nset:normal"))  # передумал: всё придержанное приходит сразу
-    assert [o[1] for o in a.sent("approval")] == ["1"]
-
-    run(core.submit(a, "9", "Анна", "Ещё одно описание", png))
-    did2 = draft_id()
-    ops.set_mode(a, "1", "defer")
-    core.db.execute("DELETE FROM deferred")
-    ops.enqueue(a, "1", did2)
-    core._set(did2, status="deleted")
-    monkeypatch.setattr(time, "time", lambda: ts(2026, 10, 27, 11))
-    assert run(ops.flush_deferred()) == 0
-    assert core.db.execute("SELECT COUNT(*) FROM deferred").fetchone()[0] == 0  # удалённый черновик не шлём
+def test_legacy_deferred_draft_is_sent_with_sound_once_and_resolved_drafts_are_dropped(tg, llm, png):
+    tg.admins = ["1"]
+    delivered = run(core.submit(tg, "9", "Анна", "Заменили масло", png))
+    cancelled = run(core.submit(tg, "9", "Анна", "Заменили фильтр", png))
+    for did in (delivered, cancelled):
+        ops.enqueue(tg, "1", did)
+    core._set(cancelled, status="deleted")
+    core.db.execute("INSERT INTO prefs VALUES('tg','1','notify_mode','defer')")
+    core.db.commit()
+    tg.out.clear()
+    now = ts(2026, 10, 25, 22)
+    assert run(ops.flush_deferred(now)) == 1
+    assert run(ops.flush_deferred(now)) == 0
+    assert [o[2] for o in tg.sent("approval")] == [delivered]
+    assert not tg.sent("silent")
+    assert core.get(delivered)["last_sent"] == now
 
 
-def test_actor_gets_new_variant_immediately_even_in_defer_mode(tg, llm, png, monkeypatch):
-    run(core.submit(tg, "9", "Анна", "Заменили масло и фильтры", png))
-    did = draft_id()
-    monkeypatch.setattr(time, "time", lambda: ts(2026, 10, 26, 22))
-    ops.set_mode(tg, "1", "defer")
+def test_actor_gets_new_variant_immediately(tg, llm, png):
+    did = run(core.submit(tg, "9", "Анна", "Заменили масло и фильтры", png))
     before = len(tg.sent("approval"))
     run(core.on_action(tg, "1", "regen", did, 1))
-    assert [o[1] for o in tg.sent("approval")[before:]] == ["1", "2"]  # действующий администратор не ждёт своего окна уведомлений
-
-
-def test_reminders_respect_mute_and_pause(tg, llm, png, monkeypatch):
-    tg.admins = ["1"]
-    monkeypatch.setenv("NOTIFY_HOURS", "0-24")
-    monkeypatch.setenv("NOTIFY_DAYS", "1-7")
-    run(core.submit(tg, "9", "Анна", "Заменили масло и фильтры", png))
-    draft_id()
-    t = time.time() - 4 * 3600
-    core.db.execute("UPDATE drafts SET created=?, last_sent=?", (t, t))
-    core.db.commit()
-    ops.set_setting("paused", "1")
-    assert run(core.remind_once()) == 1  # прежняя пауза больше не блокирует напоминания
-    core.db.execute("UPDATE drafts SET reminded=0,last_sent=0")
-    core.db.commit()
-    ops.set_setting("paused", "0")
-    ops.set_mode(tg, "1", "muted")
-    assert run(core.remind_once()) == 1
-    assert [o[1] for o in tg.sent("silent")] == ["1"]  # напоминание администратору в режиме «мут» идёт тихо
+    assert [o[1] for o in tg.sent("approval")[before:]] == ["1", "2"]
 
 
 # ---------- пауза ----------

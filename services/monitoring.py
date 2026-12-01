@@ -249,14 +249,14 @@ async def status_text(adapter: core.Adapter, include_global=True) -> str:
     return "\n".join(lines)
 
 
-async def _send_review_notice(adapter, uid, text, rows, drafts, silent=False):
+async def _send_review_notice(adapter, uid, text, rows, drafts):
     def require_access():
         if any(not core.can_manage_draft(adapter, uid, core.get(d["id"])) for d in drafts):
             raise PermissionError("Права на черновик отозваны до отправки уведомления")
 
     require_access()
     kw = {"preflight": require_access} if getattr(adapter, "supports_review_preflight", False) else {}
-    await adapter.send_menu(uid, text, rows, silent=silent, **kw)
+    await adapter.send_menu(uid, text, rows, **kw)
 
 
 async def remind_once(now: float | None = None) -> int:
@@ -264,8 +264,7 @@ async def remind_once(now: float | None = None) -> int:
     Возвращает число черновиков, о которых напомнили."""
     now = now or time.time()
     after = float(core.env("REMIND_AFTER_MIN", "180")) * 60
-    # напоминаем только в рабочее время (NOTIFY_HOURS/NOTIFY_DAYS/NOTIFY_TZ)
-    if after <= 0 or not ops.in_window(now):
+    if after <= 0:
         return 0
     rows = core.db.execute("SELECT * FROM drafts WHERE status='pending' AND reminded=0 "
                       "AND COALESCE(NULLIF(last_sent,0), created) < ? ORDER BY id", (now - after,)).fetchall()
@@ -289,7 +288,7 @@ async def remind_once(now: float | None = None) -> int:
                 "Нажмите, чтобы показать пост ещё раз:")
         rows_ = [[(f"📨 {(d['author_name'] or 'Пост')[:14]}, {core._ago(age(d))}", f"d:show:{d['id']}:{d['attempts']}")] for d in ds]
         try:
-            await _send_review_notice(ad, uid, text, rows_, ds, silent=ops.delivery_for(ad, uid, now) == "silent")
+            await _send_review_notice(ad, uid, text, rows_, ds)
             delivered.update(d["id"] for d in ds)
         except Exception:
             core.log.warning("не удалось напомнить участнику %s", uid, exc_info=True)
@@ -304,7 +303,7 @@ async def reminder_loop():
     while True:
         try:
             await ops.announce_update_result()
-            await ops.flush_deferred()  # придержанные черновики уходят, когда началось рабочее время
+            await ops.flush_deferred()
             await core.remind_once()
             await core.warn_expiring_once()
             if time.time() - last_clean > int(core.env("HOUSEKEEPING_SEC", "21600")) or core.cleanup_pending():  # раз в 6 часов
@@ -340,8 +339,7 @@ async def warn_expiring_once(now=None):
                 await _send_review_notice(ad, uid, f"⏳ Пост №{d['id']} от {d['author_name'] or 'сотрудника'} "
                                    f"будет удалён примерно через {core._ago(deadline - now)}.\n"
                                    "Проверьте материал до истечения срока хранения.",
-                                   [[("📨 Открыть пост", f"d:show:{d['id']}:{d['attempts']}")]], [d],
-                                   silent=ops.delivery_for(ad, uid, now) != "normal")
+                                   [[("📨 Открыть пост", f"d:show:{d['id']}:{d['attempts']}")]], [d])
                 sent += 1
             except Exception:
                 core.log.warning("не удалось предупредить об удалении %s", d["id"], exc_info=True)

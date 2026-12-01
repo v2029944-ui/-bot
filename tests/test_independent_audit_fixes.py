@@ -97,11 +97,6 @@ def test_weekly_statistics_count_publication_time(mx,llm,png):
     assert 'опубликовано за неделю: 1' in run(core.status_text(mx))
 
 
-def test_empty_midnight_working_window_is_rejected(monkeypatch):
-    monkeypatch.setenv('NOTIFY_HOURS','24-0')
-    assert ops.config_problem() is not None
-
-
 def test_confirmation_off_suppresses_material_confirmation(monkeypatch):
     async def scenario():
         ad = max_.Max('dummy','-100',[],['9'],['1'])
@@ -323,13 +318,6 @@ def test_person_lookup_is_targeted_and_keeps_legacy_roles(mx, monkeypatch):
         pytest.fail('single-person lookup must not load all people')
     monkeypatch.setattr(core, '_db_people', full_list)
     assert core._person(mx, '9')['role'] == 'member'
-
-
-@pytest.mark.parametrize('value,expected', [('0-24', True), ('24-0', False), ('0-0', False), ('24-24', False),
-                                           ('20-6', True), ('24-6', True), ('6-24', True)])
-def test_working_window_boundaries(monkeypatch, value, expected):
-    monkeypatch.setenv('NOTIFY_HOURS', value)
-    assert (ops.config_problem() is None) is expected
 
 
 def test_disabled_reminders_do_not_prevent_process_startup(tmp_path):

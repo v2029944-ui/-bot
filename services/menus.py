@@ -16,7 +16,7 @@ import spaces
 from services import monitoring, review
 
 MANAGEMENT_ACTIONS = {
-    "admin", "menu", "status", "check_llm", "inbox", "inretry", "upd", "updgo", "service",
+    "admin", "menu", "status", "check_llm", "inbox", "inretry", "upd", "updgo", "service", "channels",
     "spaces", "space_add", "space", "space_fields", "space_edit", "space_save", "space_check",
     "spaces_archive", "space_archive", "space_restore", "space_apply",
 }
@@ -205,6 +205,13 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
         if not spaces.INSTALLED or not core.is_global_admin(adapter, uid):
             return "⛔ Общий список доступен только главному администратору.", None
         return _global_review_menu(uid, parts)
+    if act == "space_check":
+        rows = [[("Проверить все каналы", "w:0:m:channels")]] if spaces.global_admin(uid) else None
+        return "Проверка каналов теперь доступна главному администратору в разделе «Обслуживание».", rows
+    if act in ("notif", "nset"):
+        if not core.is_admin(adapter, uid):
+            return core.SUBMISSION_HELP, None
+        return "Уведомления приходят сразу со звуком.", core.menu_for(adapter, uid)
     common = act in COMMON_RULE_ACTIONS
     models = comparison.is_menu_action(act)
     if common and (not spaces.INSTALLED or not core.is_global_admin(adapter, uid)):
@@ -261,8 +268,11 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
             return core.SUBMISSION_HELP, None
         rows = [[("📊 Статус", "m:status"), ("📥 Очередь материалов", "m:inbox")]]
         if core.is_global_admin(adapter, uid):
-            rows += [[("🤖 Модели генерации", "m:compare")], [("🔄 Обновить", "m:upd")]]
+            rows += [[("🤖 Модели генерации", "m:compare")], [("Проверить каналы", "m:channels")],
+                     [("🔄 Обновить", "m:upd")]]
         return "Обслуживание", rows
+    if act == "channels":
+        return await spaces.channels_menu(adapter, uid, parts)
     if act in ("post_settings", "rules", "rules_set", "rule_set", "del", "add") and not core.is_admin(adapter, uid):
         return "⛔ Настройки меняет только администратор.", None
     if act == "post_settings":
@@ -273,7 +283,7 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
             return "⛔ Людей добавляет только администратор пространства.", None
         spaces.WAITING_MEMBER.add((spaces.active_id(), uid))
         return "Отправьте ID человека в MAX. Он будет добавлен как участник.", input_rows(adapter, uid)
-    if act in ("space", "space_fields", "space_edit", "space_check"):
+    if act in ("space", "space_fields", "space_edit"):
         return await spaces.settings_menu(adapter, uid, payload, parts)
     if act in ("spaces_archive", "space_archive", "space_restore"):
         return await spaces.lifecycle_menu(adapter, uid, payload, parts)
@@ -370,16 +380,6 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
         command_context.mutate("rule_delete_button", remove)
         page = int(parts[3]) if len(parts) == 4 and parts[3].isdigit() and len(parts[3]) < 8 else 0
         return rules_view(page, common=common)
-    if act in ("notif", "nset") and not core.is_admin(adapter, uid):
-        return "⛔ Уведомления о черновиках настраивает администратор.", None
-    if act == "notif":
-        return ops.notif_view(adapter, uid)
-    if act == "nset":
-        mode = parts[2] if len(parts) > 2 else ""
-        if mode in ops.MODES:
-            ops.set_mode(adapter, uid, mode)
-            await ops.flush_deferred(adapter=adapter, uid=uid)  # сменил режим — придержанное придёт сразу
-        return ops.notif_view(adapter, uid, saved=mode in ops.MODES)
     if act == "status":
         return await status_view(adapter, uid, workspace=payload == "m:status:workspace")
     if act in core.PEOPLE_ACTS:

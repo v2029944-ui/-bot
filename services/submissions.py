@@ -59,9 +59,7 @@ def _approval_adapter(d: dict, fallback: core.Adapter) -> core.Adapter:
 
 async def _send_draft(d: dict, did: int, post: str, fallback: core.Adapter,
                       actor: str | None = None) -> tuple[int, Exception | None]:
-    """Доставляем черновик действующим администраторам своего пространства.
-    Режим уведомлений у каждого свой: без звука или придержать до рабочего времени. Тому, кто сам
-    только что нажал кнопку (actor), новый вариант приходит сразу и обычным образом."""
+    """Сразу доставляем черновик действующим администраторам пространства."""
     approval = core._approval_adapter(d, fallback)
     sent, last = 0, None
     failed = []
@@ -73,13 +71,8 @@ async def _send_draft(d: dict, did: int, post: str, fallback: core.Adapter,
         if not current or not core.can_manage_draft(approval, a, current):
             core.log.info("доставка черновика %s получателю %s пропущена: права изменились", did, a)
             continue
-        mode = "normal" if a == actor else ops.delivery_for(approval, a)
         try:
-            if mode == "defer":
-                ops.enqueue(approval, a, did)  # придёт, когда начнётся рабочее время
-                sent += 1
-                continue
-            kw = {"silent": True} if mode == "silent" else {}
+            kw = {}
             if getattr(approval, "supports_approval_resume", False):
                 kw["resume"] = True
             await approval.send_for_approval(a, did, d["photo"], post, **kw, **core.media_kw(d))
