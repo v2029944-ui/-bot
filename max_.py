@@ -383,11 +383,14 @@ class Max(core.Adapter):
                         return True  # verified cleanup is limited to this participant's private message
             atts = []
             admin_rows = []
+            source_rows = []
             removed = False
             for att in body.get("attachments") or []:
                 kind, payload = att["type"], att["payload"]
                 if kind == "inline_keyboard":
                     if replacement is not None:
+                        source_rows += [[b for b in row if spaces.payload(b).startswith("d:source:")]
+                                        for row in payload["buttons"]]
                         admin_rows += [[b for b in row if spaces.payload(b) == "m:admin"] for row in payload["buttons"]]
                         continue
                     if participant_uid is not None:
@@ -406,7 +409,9 @@ class Max(core.Adapter):
             if participant_uid is not None and not removed:
                 return True
             if replacement is not None:
-                rows = spaces.namespace(replacement, getattr(self, "workspace_id", None)) + [row for row in admin_rows if row]
+                rows = ([row for row in source_rows if row]
+                        + spaces.namespace(replacement, getattr(self, "workspace_id", None))
+                        + [row for row in admin_rows if row])
                 if rows:
                     atts.append({"type": "inline_keyboard", "payload": {"buttons": rows}})
             edit: dict[str, Any] = {"attachments": atts}
@@ -783,12 +788,6 @@ class Max(core.Adapter):
                 self._queue_ui_cleanup("delete", old["mid"], uid)
         core.db.commit()
 
-    @staticmethod
-    def _approval_label(model=None):
-        workspace = spaces.review_workspace_heading()
-        model_label = f"Модель: {model}" if model else ""
-        return " · ".join(label for label in (workspace, model_label) if label)[:128]
-
     async def send_for_approval(self, approver, did, photo, post, silent=False, video=None, media=None, resume=False):
         def require_access():
             current = core.get(did)
@@ -812,8 +811,9 @@ class Max(core.Adapter):
             inbox = [[{"type": "callback", "text": REVIEW_ALL_BUTTON, "payload": "w:0:m:pending:all"}]]
 
         def heading_button(label):
-            return [[{"type": "callback", "text": label, "payload": f"d:source:{did}:{n}"}]] if label else []
+            return [[{"type": "callback", "text": label[:128], "payload": f"d:source:{did}:{n}"}]] if label else []
 
+        workspace_button = heading_button(spaces.review_workspace_name())
         options = json.loads(d.get("candidates") or "[]")
         if options:
             delivered = 0
@@ -835,12 +835,12 @@ class Max(core.Adapter):
                     continue
                 option_post = comparison.strip_review_labels(option["post"], d) if unpublished else option["post"]
                 content = post_footer.render(option_post, "max", preview)
-                label = self._approval_label(option["model"])
+                model_button = heading_button(f"Модель: {option['model']}")
                 rows = [[{"type": "callback", "text": "✅ Выбрать этот вариант", "payload": f"d:choose_{index}:{did}:{n}"}],
                         [{"type": "callback", "text": "🔁 Заново", "payload": f"d:redo:{did}:{n}"}],
                         [{"type": "callback", "text": "❌ Отклонить материал", "payload": f"d:del:{did}:{n}"}]]
-                resp = await self._send({"user_id": approver}, content, photo, rows + heading_button(label) + inbox, silent=silent, video=video, media=media,
-                                        preflight=require_access)
+                resp = await self._send({"user_id": approver}, content, photo, workspace_button + model_button + rows + inbox,
+                                        silent=silent, video=video, media=media, preflight=require_access)
                 sent_mid = _mid(resp)
                 if resume:
                     self._save_approval_delivery(did, n, approver, index, sent_mid)
@@ -851,15 +851,14 @@ class Max(core.Adapter):
             self._record_draft_delivery(delivered_mids, approver, did, n)
             return
         post = post_footer.render(post, "max", preview)
-        label = self._approval_label()
         buttons = [[{"type": "callback", "text": label, "payload": payload}
                     for label, payload in row] for row in core.approval_rows(did, n)]
         saved_mid = await self._approval_delivery_mid(did, n, approver, -1) if resume else None
         if saved_mid:
             self._record_draft_delivery([saved_mid], approver, did, n)
             return
-        resp = await self._send({"user_id": approver}, post, photo, buttons + heading_button(label) + inbox, silent=silent, video=video, media=media,
-                                preflight=require_access)
+        resp = await self._send({"user_id": approver}, post, photo, workspace_button + buttons + inbox,
+                                silent=silent, video=video, media=media, preflight=require_access)
         sent_mid = _mid(resp)
         if resume:
             self._save_approval_delivery(did, n, approver, -1, sent_mid)
