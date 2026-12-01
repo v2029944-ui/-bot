@@ -88,12 +88,17 @@ def active_id():
     return CURRENT.get().id if CURRENT.get() else 0
 
 
-def review_workspace_heading():
+def review_workspace_name():
     if not INSTALLED:
         return ""
     space = CURRENT.get()
     name = space.name if space else root().name
-    return f"Пространство: {' '.join(name.split())[:80]} (№{active_id()})"
+    return " ".join(name.split())[:80]
+
+
+def review_workspace_heading():
+    name = review_workspace_name()
+    return f"Пространство: {name} (№{active_id()})" if name else ""
 
 
 def strip_review_workspace_heading(text):

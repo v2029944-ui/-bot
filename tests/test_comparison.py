@@ -252,7 +252,9 @@ def test_real_max_redo_opens_options_on_existing_card_without_requesting_models(
         count = len(api.of("POST"))
         await ad.on_callback({"user": {"user_id": 1}, "callback_id": "redo-options",
                               "payload": f"d:redo:{did}:1", "message": {"body": {"mid": mid}}})
-        payloads = [b["payload"] for b in buttons(api.of("PUT")[-1][3])]
+        edited_buttons = buttons(api.of("PUT")[-1][3])
+        assert edited_buttons[0]["text"] == f"Модель: {MODELS[-1]}"
+        payloads = [b["payload"] for b in edited_buttons]
         assert all(f"d:{action}:{did}:1" in payloads for action in ("regen", "length", "redoc", "back")), payloads
         assert len(llm.calls) == 4 and len(api.of("POST")) == count
         await ad.on_callback({"user": {"user_id": 1}, "callback_id": "length-options",

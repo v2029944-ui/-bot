@@ -1,3 +1,4 @@
+import json
 import shutil
 import time
 from unittest.mock import AsyncMock
@@ -69,7 +70,8 @@ def seed_service_only():
     db.commit()
 
 
-def test_review_card_names_original_workspace_and_links_to_common_inbox(runtime, monkeypatch):
+@pytest.mark.parametrize("compare_models", [False, True])
+def test_review_card_puts_workspace_name_first_and_links_to_common_inbox(runtime, monkeypatch, compare_models):
     ad, _ = runtime
     sid = create(ad)["id"]
     space = spaces.get(sid)
@@ -88,15 +90,23 @@ def test_review_card_names_original_workspace_and_links_to_common_inbox(runtime,
             (time.time(), '{"enabled":true,"marker":"{bot}","text":"ссылка","max":"https://example.test"}'),
         )
         core.db.commit()
+        models = ("gpt-4.1-mini", "gemini-2.5-flash-lite") if compare_models else ()
+        if models:
+            core._set(1, candidates=json.dumps([{"model": model, "post": "Тест {bot}"} for model in models]))
         adapter = core.ADAPTERS["max"]
         run(adapter.send_for_approval("1", 1, "", "Тест {bot}"))
-    target, text, buttons = sent[0]
-    assert target == {"user_id": "1"}
-    assert "Пространство:" not in text
-    assert any(button["text"] == f"Пространство: Механика & сервис <1> (№{sid})" and button["payload"] == "d:source:1:1"
-               for row in buttons for button in row)
-    assert '<a href="https://example.test">ссылка</a>' in text
-    assert any(button["payload"] == "w:0:m:pending:all" for row in buttons for button in row)
+    assert len(sent) == (len(models) if models else 1)
+    for index, (target, text, buttons) in enumerate(sent):
+        assert target == {"user_id": "1"}
+        assert space.name not in text
+        assert buttons[0] == [{"type": "callback", "text": space.name, "payload": "d:source:1:1"}]
+        if models:
+            assert buttons[1][0]["text"] == f"Модель: {models[index]}"
+            assert buttons[2][0]["payload"] == f"d:choose_{index}:1:1"
+        else:
+            assert buttons[1][0]["payload"] == "d:del:1:1"
+        assert '<a href="https://example.test">ссылка</a>' in text
+        assert any(button["payload"] == "w:0:m:pending:all" for row in buttons for button in row)
 
 
 
