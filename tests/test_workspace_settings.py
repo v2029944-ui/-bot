@@ -1096,31 +1096,38 @@ def test_global_model_picker_applies_to_active_and_new_workspaces(runtime, monke
 
 
 def test_models_open_from_service_as_one_global_max_menu(runtime, monkeypatch):
+    import httpx
     from test_admin_menu_button import Api, buttons
     from test_model_picker import INFO, PAIR
-    from test_restart_navigation import callback, connect
 
     import comparison
 
     ad, _ = runtime
     seed_service_only()
     api = Api()
-    connect(monkeypatch, api, [ad])
+    monkeypatch.setattr(max_.Max, "send_menu", MAX_SEND_MENU)
     monkeypatch.setattr(comparison, "fetch_catalog", AsyncMock(return_value={name: INFO for name in PAIR}))
     core.db.execute("DELETE FROM max_ui")
     core.db.commit()
 
+    async def press(payload, mid=None):
+        await ad.handle({"update_type": "message_callback",
+                         "callback": {"callback_id": payload, "user": {"user_id": 1}, "payload": payload},
+                         "message": {"body": {"mid": mid}} if mid else None})
+
     async def scenario():
-        await ad.handle(callback(1, "w:0:m:service"))
+        await ad.http.aclose()
+        ad.http = httpx.AsyncClient(base_url=max_.API, transport=httpx.MockTransport(api.handler))
+        await press("w:0:m:service")
         mid = f"m{api.n}"
         models = next(b["payload"] for b in buttons(api.messages[mid]) if b["text"] == "🤖 Модели генерации")
-        await ad.handle(callback(1, models, mid))
+        await press(models, mid)
         assert "Для всех пространств" in api.messages[mid]["text"]
         pick = next(b["payload"] for b in buttons(api.messages[mid]) if b["text"] == "☑ Выбрать модели")
-        await ad.handle(callback(1, pick, mid))
+        await press(pick, mid)
         save = next(b["payload"] for b in buttons(api.messages[mid]) if b["text"] == "✅ Сохранить")
         assert save.startswith("w:0:m:models_save:")
-        await ad.handle(callback(1, save, mid))
+        await press(save, mid)
         assert comparison.config()["models"] == PAIR
         assert any(b["payload"] == "w:0:m:service" for b in buttons(api.messages[mid]))
         assert len(api.of("POST")) == 1
