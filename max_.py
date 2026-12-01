@@ -1379,9 +1379,11 @@ class Max(core.Adapter):
         if not isinstance(payload, str):
             return  # payload не обязателен в официальной схеме Callback
         review_inbox = spaces.is_review_inbox(payload)
+        act = payload.split(":", 2)[1] if ":" in payload else ""
+        model_menu = payload.startswith("m:") and comparison.is_menu_action(act)
         if payload.startswith("d:"):
             spaces.clear_review_confirmation(uid)
-        if not review_inbox and not payload.startswith(("m:compare", "m:models_")):
+        if not review_inbox and not model_menu:
             comparison.picker_state().pop((self.name, str(uid)), None)
         expected_channels = None
         closure_snapshot = None
@@ -1408,9 +1410,8 @@ class Max(core.Adapter):
         pressed = ((cb.get("message") or {}).get("body") or {}).get("mid")  # сообщение, под которым нажали
         from services.menus import COMMON_RULE_ACTIONS, MANAGEMENT_ACTIONS
 
-        act = payload.split(":", 2)[1] if ":" in payload else ""
         global_menu = spaces.global_admin(uid) and not spaces.active_id() and (
-            review_inbox or act in MANAGEMENT_ACTIONS or act in COMMON_RULE_ACTIONS
+            review_inbox or model_menu or act in MANAGEMENT_ACTIONS or act in COMMON_RULE_ACTIONS
         )
         ctx: dict[str, Any] = {
             "uid": str(uid), "sent_menu": False, "review_inbox": review_inbox, "global_menu": global_menu,

@@ -1,5 +1,6 @@
-"""Выбор моделей AITunnel для пространства: одна модель или сравнение нескольких."""
+"""Общий выбор моделей AITunnel: одна модель или сравнение нескольких."""
 import contextvars
+import hashlib
 import json
 import math
 import secrets
@@ -13,7 +14,7 @@ import spaces
 MODEL: contextvars.ContextVar[str | None] = contextvars.ContextVar("generation_model", default=None)
 MAX_MODELS = 4
 PAGE_SIZE = 8
-POLICY_VERSION = 1  # Bump when changing the allowlist to expire stored picker snapshots.
+POLICY_VERSION = 2  # Expire picker snapshots from before settings became shared.
 DEFAULT_MODEL = "gpt-4.1-mini"
 BUDGET_MODELS = frozenset({"gpt-4.1-mini", "gpt-4.1-nano", "gpt-4o-mini",
                            "gemini-2.5-flash-lite", "gemini-3.1-flash-lite"})
@@ -45,6 +46,11 @@ def strip_review_labels(text, draft):
 
 
 def config():
+    with spaces.enter(None):
+        return _config()
+
+
+def _config():
     import ops
     c = json.loads(ops.get_setting("model_comparison", '{"enabled":false,"models":[]}'))
     models = list(dict.fromkeys(name for name in c["models"] if name in BUDGET_MODELS))[:MAX_MODELS]
@@ -54,6 +60,22 @@ def config():
         c = {**c, "models": models}
         ops.set_setting("model_comparison", json.dumps(c))
     return c
+
+
+def _save_config(c):
+    import ops
+    with spaces.enter(None):
+        ops.set_setting("model_comparison", json.dumps(c))
+
+
+def is_menu_action(action):
+    return action in ("compare", "compare_toggle", "compare_set", "compare_default", "compare_refresh",
+                      "compare_pick", "models_set", "models_page", "models_save")
+
+
+def _default_action(c):
+    version = hashlib.sha256(json.dumps(c, sort_keys=True).encode()).hexdigest()[:16]
+    return f"m:compare_default:{version}"
 
 
 def default_model():
@@ -138,19 +160,22 @@ async def fetch_catalog():
 
 def picker_state():
     import core
-    return dialog_state.PendingMap(core.db, "model_picker")
+    db = spaces.root().db if spaces.INSTALLED else core.db
+    return dialog_state.PendingMap(db, "model_picker")
 
 
 def view():
     c = config()
     models = c["models"] if c["enabled"] else []
-    text = ("🤖 Модели генерации\n" + ("\n".join(models) if models else f"По умолчанию: {default_model()}") +
+    text = ("🤖 Модели генерации\nДля всех пространств\n\n" + ("\n".join(models) if models else f"По умолчанию: {default_model()}") +
             "\n\nДоступны компактные GPT mini/nano и Gemini Flash Lite. " +
             f"Один материал — {len(models) or 1} запрос(а) генерации. "
             "Одна модель — обычный пост; несколько — варианты для выбора перед публикацией.")
     rows = [[("☑ Выбрать модели", "m:compare_pick")], [("⭐ Рекомендованная пара", "m:compare_refresh")]]
     if models:
-        rows.append([("Модель по умолчанию", "m:compare_set:0")])
+        rows.append([("Модель по умолчанию", _default_action(c))])
+    if spaces.INSTALLED:
+        rows.append([("← Обслуживание", "m:service")])
     return text, rows
 
 
@@ -180,12 +205,11 @@ def picker_view(state, notice=""):
 
 
 async def menu(toggle=False, enabled=None, refresh=False, *, adapter=None, uid=None, action=None):
-    async with resources.slot(f"comparison:{spaces.active_id()}", 1):
+    async with resources.slot("comparison", 1):
         return await _menu(toggle, enabled, refresh, adapter=adapter, uid=uid, action=action)
 
 
 async def _menu(toggle=False, enabled=None, refresh=False, *, adapter=None, uid=None, action=None):
-    import ops
     key = (adapter.name, str(uid)) if adapter is not None else ("max", str(uid))
     current = config()
     previous = picker_state().get(key)
@@ -230,18 +254,23 @@ async def _menu(toggle=False, enabled=None, refresh=False, *, adapter=None, uid=
             if config() != state["before"]:
                 picker_state().pop(key, None)
                 return "Настройки изменились. Откройте список заново.", view()[1]
-            ops.set_setting("model_comparison", json.dumps({"enabled": True, "models": state["selected"]}))
+            _save_config({"enabled": True, "models": state["selected"]})
             picker_state().pop(key, None)
             text, rows = view()
-            return "✅ Модели сохранены для этого пространства.\n\n" + text, rows
+            return "✅ Модели сохранены для всех пространств.\n\n" + text, rows
         else:
             return picker_view(state, "Неизвестное действие.")
         result = picker_view(state)
         picker_state()[key] = state
         return result
     picker_state().pop(key, None)
+    if action and action.startswith("m:compare_default:"):
+        if not current["enabled"] or action != _default_action(current):
+            text, rows = view()
+            return "Настройки уже изменились. Используйте актуальное меню.\n\n" + text, rows
+        enabled = False
     if enabled is False or toggle and current["enabled"]:
-        ops.set_setting("model_comparison", json.dumps({**current, "enabled": False}))
+        _save_config({**current, "enabled": False})
         return view()
     opening = refresh or enabled is True or toggle or action == "m:compare_pick"
     if not opening:
@@ -250,7 +279,8 @@ async def _menu(toggle=False, enabled=None, refresh=False, *, adapter=None, uid=
         catalog = await fetch_catalog()
         recommended = select(catalog) if len(catalog) >= 2 else list(catalog)
     except (httpx.HTTPError, ValueError, TypeError, AttributeError):
-        return "Не удалось получить список подходящих моделей AITunnel. Настройки не изменены.", [[("Повторить", "m:compare_pick")]]
+        return ("Не удалось получить список подходящих моделей AITunnel. Настройки не изменены.",
+                [[("Повторить", "m:compare_pick")], [("← К моделям", "m:compare")]])
     selected = recommended if refresh or not current["models"] else [name for name in current["models"] if name in catalog][:MAX_MODELS]
     ordered = list(dict.fromkeys([*recommended, *selected, *sorted(catalog)]))
     state = {"policy": POLICY_VERSION, "token": secrets.token_urlsafe(8), "revision": 0, "names": ordered,
