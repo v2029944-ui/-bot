@@ -81,12 +81,6 @@ async def on_action(adapter: core.Adapter, user_id, action: str, did: int, attem
         return False, ""
     if d["attempts"] != attempt:
         return True, "Это устаревший вариант. Используйте последнее сообщение с постом."
-    if action == "source":
-        if not spaces.INSTALLED:
-            return False, "Черновик основного пространства."
-        space = spaces.CURRENT.get()
-        name = space.name if space else spaces.root().name
-        return False, f"Пространство: {name} (№{spaces.active_id()})."
     options = json.loads(d.get("candidates") or "[]")
     if action.startswith("choose_"):
         index = action.removeprefix("choose_")

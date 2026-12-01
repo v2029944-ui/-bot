@@ -109,6 +109,41 @@ def test_review_card_puts_workspace_name_first_and_links_to_common_inbox(runtime
         assert any(button["payload"] == "w:0:m:pending:all" for row in buttons for button in row)
 
 
+@pytest.mark.parametrize("case", ["workspace", "archived", "former_admin", "legacy"])
+def test_workspace_label_only_acknowledges_tap(runtime, monkeypatch, case):
+    import dialog_state
+
+    adapter, messages = runtime
+    workspace = spaces.get(create(adapter)["id"])
+    uid = "99" if case == "former_admin" else "1"
+    payload = "d:source:1:1" if case == "legacy" else f"w:{999999 if case == 'archived' else workspace.id}:d:source:1:1"
+    send = AsyncMock(return_value={"success": True})
+    monkeypatch.setattr(max_.Max, "call", send)
+    spaces.select_for_user(uid, workspace.id)
+    confirmations = dialog_state.PendingMap(spaces.root().db, "review_clear")
+    key = ("max", uid)
+    confirmations[key] = {"token": "still-current"}
+    adapter._ui_set(uid, menu="card", btn={"mid": "card"})
+    with spaces.enter(workspace):
+        core.WAITING_EDIT[key] = (2, 1)
+        workspace.memory["ADAPTERS"]["max"]._confirmations()[key] = ["d:okyes:2:1:current"]
+    sent_before = list(messages)
+
+    run(adapter.handle({"update_type": "message_callback", "callback": {
+        "callback_id": "workspace-label", "user": {"user_id": int(uid)}, "payload": payload,
+    }, "message": {"body": {"mid": "card"}}}))
+
+    send.assert_awaited_once_with("POST", "/answers", params={"callback_id": "workspace-label"},
+                                  json={}, _rate_key=f"user:{uid}")
+    assert messages == sent_before
+    assert adapter._ui(uid) == {"menu": "card", "btn": {"mid": "card"}}
+    assert confirmations[key] == {"token": "still-current"}
+    assert spaces.root().db.execute("SELECT sid FROM workspace_routes WHERE uid=?", (uid,)).fetchone()[0] == workspace.id
+    with spaces.enter(workspace):
+        assert core.WAITING_EDIT[key] == (2, 1)
+        assert workspace.memory["ADAPTERS"]["max"]._confirmations()[key] == ("d:okyes:2:1:current",)
+    adapter._ui_set(uid, menu=None, btn=None)
+
 
 @pytest.mark.parametrize("case", ["copied", "legacy", "partial", "ordinary", "copied_model", "legacy_model", "unknown_model"])
 def test_review_workspace_heading_does_not_reach_new_publications(runtime, monkeypatch, case):
