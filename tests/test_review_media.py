@@ -1,3 +1,5 @@
+import base64
+import io
 import json
 import time
 from pathlib import Path
@@ -5,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from conftest import run
+from PIL import Image, ImageDraw
 from test_workspace_settings import create
 from test_workspace_settings import runtime as runtime
 
@@ -110,6 +113,33 @@ def test_admin_edits_attachments_in_original_workspace_and_publishes_text_only(r
         assert previews.await_count == 5 and not llm.calls
 
     run(scenario())
+
+
+@pytest.mark.parametrize("direction,size,corner", [("left", (30, 40), (4, 35)), ("right", (30, 40), (25, 4)),
+                                                    ("half", (40, 30), (35, 25))])
+def test_turn_photo_replaces_only_selected_attachment_and_updates_generation_preview(mx, llm, png, direction, size, corner):
+    buf = io.BytesIO()
+    with Image.new("RGB", (40, 30), "white") as photo:
+        ImageDraw.Draw(photo).rectangle((0, 0, 12, 12), fill="red")
+        photo.save(buf, "PNG")
+    did = run(core.submit_album(mx, "9", "Анна", "Проверили форсунку",
+                               [{"type": "image", "data": data} for data in (png, buf.getvalue())]))
+    before = core.get(did)
+    previous = core.draft_media(before)
+    action = f"media_{direction}_2"
+    assert "нет прав" in run(core.on_action(mx, "9", action, did, 1))[1]
+    assert run(core.on_action(mx, "5", action, did, 1)) == (True, "")
+    after = core.get(did)
+    rotated = core.draft_media(after)
+    with Image.open(rotated[1]["path"]) as image:
+        red, green, blue = image.getpixel(corner)
+        assert image.size == size and red > 200 and green < 50 and blue < 50
+    assert rotated[0] == previous[0] and after["post"] == before["post"]
+    assert after["attempts"] == 2 and not Path(previous[1]["path"]).exists()
+    assert len(llm.calls) == 1
+    assert "устаревший" in run(core.on_action(mx, "5", action, did, 1))[1]
+    assert run(core.on_action(mx, "5", "regen", did, 2))[0]
+    assert base64.b64decode(llm.calls[-1]["b64"]) == Path(after["photo"]).read_bytes()
 
 
 @pytest.mark.parametrize("change", ["cancel", "partial", "revoke", "another_draft"])

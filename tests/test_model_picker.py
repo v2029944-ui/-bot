@@ -7,9 +7,10 @@ from conftest import run
 import comparison
 import core
 import dialog_state
+import ops
 
-PAIR = ["gpt-4.1-mini", "gemini-2.5-flash-lite"]
-NAMES = [*PAIR, "gpt-4o-mini", "gpt-4.1-nano", "gemini-3.1-flash-lite",
+PAIR = ["gpt-6-luna", "gemini-2.5-flash-lite"]
+NAMES = [*PAIR, "gpt-4.1-mini", "gpt-4o-mini", "gpt-4.1-nano", "gemini-3.1-flash-lite",
          "grok-4.20", "claude-haiku-4.5", "claude-opus-5.5", "gpt-6-astra-pro", "deepseek-v4-flash-vision-exp"]
 CLIENT = httpx.AsyncClient
 INFO = {"modalities": {"input": ["text", "image"], "output": ["text"]}, "prompt_cost": 1, "completion_cost": 2}
@@ -57,7 +58,7 @@ def test_picker_shows_recommended_checks_and_full_paginated_catalog_without_gene
     monkeypatch.setattr(comparison, "PAGE_SIZE", 2)
     text, rows = open_picker(mx)
     assert state()["selected"] == PAIR and "text-only" not in state()["names"]
-    assert rows[0][0][0] == "☑ gpt-4.1-mini" and rows[1][0][0] == "☑ gemini-2.5-flash-lite"
+    assert rows[0][0][0] == "☑ gpt-6-luna" and rows[1][0][0] == "☑ gemini-2.5-flash-lite"
     assert any(p.startswith("m:models_page:") for row in rows for _, p in row)
     assert set(state()["names"]) == comparison.BUDGET_MODELS
     assert not comparison.config()["enabled"] and not llm.calls
@@ -182,7 +183,33 @@ def test_default_model_mode_can_be_restored(mx, catalog):
     open_picker(mx)
     save(mx)
     run(core.on_menu(mx, "5", "m:compare_set:0"))
-    assert not comparison.config()["enabled"] and comparison.default_model() == core.MODEL
+    assert not comparison.config()["enabled"] and comparison.default_model() == "gpt-6-luna"
+
+
+def test_aitunnel_uses_luna_instead_of_previous_default_and_keeps_manual_selection(mx, catalog):
+    legacy = json.dumps({"enabled": True, "models": ["gpt-4.1-mini", PAIR[1], PAIR[0]]})
+    ops.set_setting("model_comparison", legacy)
+    assert comparison.config()["models"] == PAIR
+    assert ops.get_setting("model_comparison") == legacy
+    open_picker(mx)
+    check(mx, PAIR[0], False)
+    check(mx, "gpt-4.1-mini", True)
+    assert "сохранены" in save(mx)[1][0]
+    assert comparison.config()["models"] == [PAIR[1], "gpt-4.1-mini"]
+
+
+def test_luna_chat_request_disables_reasoning_on_aitunnel(catalog, monkeypatch):
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    calls = []
+
+    def handler(request):
+        calls.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Проверили форсунку."}}]})
+
+    monkeypatch.setattr(comparison.httpx, "AsyncClient", lambda **kw: CLIENT(transport=httpx.MockTransport(handler), **kw))
+    assert run(core._openai("test", "test", "fake-image")) == "Проверили форсунку."
+    assert len(calls) == 1 and calls[0]["model"] == "gpt-6-luna" and calls[0]["reasoning_effort"] == "none"
+    assert calls[0]["messages"][1]["content"][0]["type"] == "image_url"
 
 
 def test_general_redo_switches_existing_post_to_new_single_model(mx, catalog, llm, png):

@@ -136,7 +136,7 @@ def test_recommended_pair_replaces_old_models_only_after_save(mx, monkeypatch):
     mx.admins = ["5"]
     monkeypatch.setattr(core, "PROVIDER", "openai")
     monkeypatch.setenv("LLM_BASE_URL", "https://api.aitunnel.ru/v1")
-    ops.set_setting("model_comparison", json.dumps({"enabled": True, "models": MODELS[:3]}))
+    comparison._save_config({"enabled": True, "models": MODELS[:3]})
     original = httpx.AsyncClient
     monkeypatch.setattr(comparison.httpx, "AsyncClient", lambda **kw: original(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=CATALOG)), **kw))
@@ -153,7 +153,7 @@ def test_failed_refresh_keeps_existing_models_and_allows_retry(mx, monkeypatch):
     monkeypatch.setattr(core, "PROVIDER", "openai")
     monkeypatch.setenv("LLM_BASE_URL", "https://api.aitunnel.ru/v1")
     previous = {"enabled": True, "models": MODELS[:3]}
-    ops.set_setting("model_comparison", json.dumps(previous))
+    comparison._save_config(previous)
     original = httpx.AsyncClient
     monkeypatch.setattr(comparison.httpx, "AsyncClient", lambda **kw: original(
         transport=httpx.MockTransport(lambda request: httpx.Response(503)), **kw))
@@ -213,7 +213,7 @@ def test_comparison_length_and_comment_regenerate_all_candidates_before_selectio
     run(core.on_text(mx, "5", "Добавь конкретики"))
     assert len(seen) == 4 and {model for model, _, _ in seen} == set(MODELS)
     for model, system, text in seen:
-        assert "150–300" in system
+        assert "до 200" in system
         assert "Добавь конкретики" in text and "Текущий вариант поста:\nВариант модели " + model in text
     assert len(json.loads(core.get(did)["candidates"])) == 4 and core.get(did)["attempts"] == 3
     assert "выберите" in run(core.on_action(mx, "5", "okyes", did, 3))[1]

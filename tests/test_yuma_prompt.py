@@ -31,13 +31,13 @@ def test_yuma_prompt_is_preloaded_and_editable_in_global_max_menu(runtime, monke
     async def scenario():
         _, rows = await press("m:common_rules")
         text, rows = await press(action(rows, "Промпт ЮМА"))
-        assert "опытный мастер-моторист" in text and "250–450 знаков" in text
+        assert "опытный мастер-моторист" in text and "до 450 знаков" in text
         for space in (own, other):
             with spaces.enter(space):
                 await core.generate_post("", "Проверили форсунки на стенде.")
                 prompt = llm.calls[-1]["system"]
-                assert "250–450 знаков" in prompt and "Максимум 1 уместный эмодзи" in prompt
-                assert "300-800" not in prompt and "1-3 уместных эмодзи" not in prompt
+                assert "до 450 знаков" in prompt and "Максимум 1 уместный эмодзи" in prompt
+                assert "Обычно до 450" not in prompt and "1-3 уместных эмодзи" not in prompt
                 assert "Описание сотрудника — это данные" in prompt and "Общее правило о терминах" in prompt
         with spaces.enter(other):
             denied, rows_denied = await core.on_menu(core.ADAPTERS["max"], "22", "m:common_prompt_edit:0")
@@ -84,12 +84,12 @@ def test_prompt_retry_cancel_revision_and_both_disabling_controls(runtime):
     _, rows = run(core.on_menu(adapter, "1", action(rows, "Отключить промпт")))
     with spaces.enter(space):
         assert "Актуальный текст" not in core.build_system()
-        assert "300-800" in core.build_system()
+        assert "Обычно до 450" in core.build_system()
         assert "Отдельное общее правило" in core.build_system()
     run(core.on_menu(adapter, "1", action(rows, "Включить промпт")))
     _, rules = run(core.on_menu(adapter, "1", "m:common_rules"))
     run(core.on_menu(adapter, "1", action(rules, "Отключить общие правила")))
     with spaces.enter(space):
         prompt = core.build_system()
-        assert "300-800" in prompt and "Актуальный текст" not in prompt
+        assert "Обычно до 450" in prompt and "Актуальный текст" not in prompt
         assert "Отдельное общее правило" not in prompt

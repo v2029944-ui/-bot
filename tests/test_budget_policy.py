@@ -11,14 +11,14 @@ import ops
 BANNED = ["grok-4.20", "grok-4.7", "claude-haiku-4.5", "claude-sonnet-5.5", "claude-opus-5.5",
           "gpt-6-astra", "gpt-6-astra-pro", "gpt-5.5-pro", "gpt-5.4-mini", "gemini-2.5-pro",
           "gemini-4-argon", "gemini-3-flash-preview", "deepseek-v4-flash-vision-exp", "gpt-audio",
-          "codestral-2508", "sonar-deep-research"]
+          "codestral-2508", "sonar-deep-research", "gpt-6-luna-pro"]
 INFO = {"modalities": {"input": ["text", "image"], "output": ["text"]}, "prompt_cost": 1, "completion_cost": 1}
 
 
 def test_picker_only_accepts_curated_small_models_even_if_large_ones_are_cheap():
     catalog = {name: INFO for name in [*comparison.BUDGET_MODELS, *BANNED]}
     assert set(comparison.eligible(catalog)) == comparison.BUDGET_MODELS
-    assert comparison.select(catalog) == ["gpt-4.1-mini", "gemini-2.5-flash-lite"]
+    assert comparison.select(catalog) == ["gpt-6-luna", "gemini-2.5-flash-lite"]
     with pytest.raises(ValueError):
         comparison.select({name: INFO for name in BANNED})
 
@@ -63,7 +63,7 @@ def test_aitunnel_env_and_pinned_context_cannot_bypass_budget_policy(monkeypatch
         assert run(core._openai("test", "test", None)) == "OK"
     finally:
         comparison.MODEL.reset(token)
-    assert calls == ["gpt-4.1-mini"] and comparison.default_model() == "gpt-4.1-mini"
+    assert calls == ["gpt-6-luna"] and comparison.default_model() == "gpt-6-luna"
 
 
 def test_old_draft_regeneration_replaces_expensive_pinned_model_but_keeps_existing_text(mx, llm, png, monkeypatch):
@@ -78,7 +78,7 @@ def test_old_draft_regeneration_replaces_expensive_pinned_model_but_keeps_existi
     seen = []
     llm.reply = lambda system, text: seen.append(comparison.MODEL.get()) or "Новый текст"
     assert run(core.on_action(mx, "5", "len_short", did, 1))[0]
-    assert seen == ["gpt-4.1-mini"] and core.get(did)["selected_model"] == "gpt-4.1-mini"
+    assert seen == ["gpt-6-luna"] and core.get(did)["selected_model"] == "gpt-6-luna"
 
 
 def test_non_aitunnel_provider_model_is_unchanged(monkeypatch):

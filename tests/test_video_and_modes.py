@@ -1,8 +1,10 @@
 """Видео (приём из MAX, согласование, публикация в MAX и Telegram) и режим Telegram «только публикация»."""
 import asyncio
+import base64
 import os
 import subprocess
 import types
+from pathlib import Path
 
 import pytest
 from conftest import FakeAdapter, draft_id, run
@@ -64,6 +66,27 @@ def test_video_input_can_be_larger_than_publication_limit(mp4, monkeypatch):
     finally:
         core._unlink(video)
         core._unlink(photo)
+
+
+def test_turning_video_updates_dimensions_and_frames_keeps_audio(llm, mp4, tmp_path):
+    mx = FakeAdapter("max", ["5"], admins=["5"])
+    core.ADAPTERS["max"] = mx
+    source, with_audio = tmp_path / "original.mp4", tmp_path / "audio.mp4"
+    source.write_bytes(mp4)
+    subprocess.run([core._ffmpeg(), "-nostdin", "-loglevel", "error", "-i", str(source),
+                    "-f", "lavfi", "-i", "sine=frequency=440", "-shortest", "-c:v", "copy",
+                    "-c:a", "aac", str(with_audio)], check=True)
+    did = run(core.submit(mx, "9", "Анна", "Проверили насос", with_audio.read_bytes(), kind="video"))
+    before = core.get(did)
+    assert run(core.on_action(mx, "5", "media_right_1", did, 1)) == (True, "")
+    after = core.get(did)
+    probe = subprocess.run([core._ffmpeg(), "-hide_banner", "-i", after["video"]], capture_output=True, text=True)
+    assert "240x320" in probe.stderr and "Audio: aac" in probe.stderr
+    assert abs(core._probe(after["video"])[0] - core._probe(with_audio)[0]) < 0.1
+    assert not Path(before["video"]).exists() and len(llm.calls) == 1
+    assert run(core.on_action(mx, "5", "regen", did, 2))[0]
+    assert base64.b64decode(llm.calls[-1]["b64"]) == Path(after["photo"]).read_bytes()
+    assert "кадра" in llm.calls[-1]["text"]
 
 
 # ---------- путь видео: согласование → публикация ----------

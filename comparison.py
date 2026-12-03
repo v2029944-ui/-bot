@@ -14,9 +14,10 @@ import spaces
 MODEL: contextvars.ContextVar[str | None] = contextvars.ContextVar("generation_model", default=None)
 MAX_MODELS = 4
 PAGE_SIZE = 8
-POLICY_VERSION = 2  # Expire picker snapshots from before settings became shared.
-DEFAULT_MODEL = "gpt-4.1-mini"
-BUDGET_MODELS = frozenset({"gpt-4.1-mini", "gpt-4.1-nano", "gpt-4o-mini",
+POLICY_VERSION = 3
+DEFAULT_MODEL = "gpt-6-luna"
+PREVIOUS_DEFAULT_MODEL = "gpt-4.1-mini"
+BUDGET_MODELS = frozenset({DEFAULT_MODEL, PREVIOUS_DEFAULT_MODEL, "gpt-4.1-nano", "gpt-4o-mini",
                            "gemini-2.5-flash-lite", "gemini-3.1-flash-lite"})
 
 
@@ -62,17 +63,19 @@ def _config():
     c = json.loads(ops.get_setting("model_comparison", '{"enabled":false,"models":[]}'))
     models = list(dict.fromkeys(name for name in c["models"] if name in BUDGET_MODELS))[:MAX_MODELS]
     if c["enabled"] and not models:
-        models = [DEFAULT_MODEL]
+        models = [DEFAULT_MODEL if budget_provider() else PREVIOUS_DEFAULT_MODEL]
     if models != c["models"]:
-        c = {**c, "models": models}
-        ops.set_setting("model_comparison", json.dumps(c))
-    return c
+        ops.set_setting("model_comparison", json.dumps({**c, "models": models}))
+    if budget_provider() and not c.get("luna_migrated"):
+        # Resolve older defaults at read time. A rollback can still read the original choice.
+        models = list(dict.fromkeys(DEFAULT_MODEL if name == PREVIOUS_DEFAULT_MODEL else name for name in models))
+    return {"enabled": c["enabled"], "models": models}
 
 
 def _save_config(c):
     import ops
     with spaces.enter(None):
-        ops.set_setting("model_comparison", json.dumps(c))
+        ops.set_setting("model_comparison", json.dumps({**c, "luna_migrated": True}))
 
 
 def is_menu_action(action):
@@ -88,7 +91,11 @@ def _default_action(c):
 def default_model():
     import core
     c = config()
-    model = c["models"][0] if c["enabled"] and c["models"] else core.MODEL
+    if c["enabled"] and c["models"]:
+        return c["models"][0]
+    model = core.MODEL
+    if budget_provider() and model == PREVIOUS_DEFAULT_MODEL:
+        return DEFAULT_MODEL
     return DEFAULT_MODEL if budget_provider() and model not in BUDGET_MODELS else model
 
 
@@ -139,7 +146,7 @@ def price(info):
 def select(catalog):
     usable = eligible(catalog)
     result = []
-    for choices in (("gpt-4.1-mini", "gpt-4o-mini"),
+    for choices in ((DEFAULT_MODEL, PREVIOUS_DEFAULT_MODEL, "gpt-4o-mini"),
                     ("gemini-2.5-flash-lite", "gemini-3.1-flash-lite")):
         found = next((name for name in choices if name in usable), None)
         if found:
@@ -175,7 +182,7 @@ def view():
     c = config()
     models = c["models"] if c["enabled"] else []
     text = ("🤖 Модели генерации\nДля всех пространств\n\n" + ("\n".join(models) if models else f"По умолчанию: {default_model()}") +
-            "\n\nДоступны компактные GPT mini/nano и Gemini Flash Lite. " +
+            "\n\nДоступны GPT-6 Luna, компактные GPT mini/nano и Gemini Flash Lite. " +
             f"Один материал — {len(models) or 1} запрос(а) генерации. "
             "Одна модель — обычный пост; несколько — варианты для выбора перед публикацией.")
     rows = [[("☑ Выбрать модели", "m:compare_pick")], [("⭐ Рекомендованная пара", "m:compare_refresh")]]
