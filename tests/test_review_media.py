@@ -116,6 +116,7 @@ def test_admin_edits_attachments_in_original_workspace_and_publishes_text_only(r
 def test_queued_media_edit_never_changes_other_draft_or_creates_submission(runtime, monkeypatch, png, change):
     root, _ = runtime
     space = spaces.get(create(root)["id"])
+    other = spaces.get(create(root, 22, -102)["id"]) if change == "another_draft" else None
     monkeypatch.setattr(max_.Max, "call", AsyncMock(return_value={}))
     monkeypatch.setattr(max_.Max, "send_for_approval", AsyncMock())
     download = AsyncMock(return_value=png)
@@ -126,8 +127,7 @@ def test_queued_media_edit_never_changes_other_draft_or_creates_submission(runti
             did, photo = seed_draft(png)
         await root.handle(callback(space, "media_replace_1", did, 1))
         await handoff(root, material("obsolete-photo"))
-        if change == "another_draft":
-            other = spaces.get(create(root, 22, -102)["id"])
+        if other is not None:
             with spaces.enter(other):
                 other_did, _ = seed_draft(png)
             await root.handle(callback(other, "show", other_did, 1))
