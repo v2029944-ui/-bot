@@ -7,7 +7,26 @@ import command_context
 ACTIVE_COUNT = 30
 ACTIVE_CHARS = 12000
 RULE_CHARS = 1000
+PROMPT_CHARS = 3000
 STALE = "Эта кнопка устарела. Используйте обновлённый список правил."
+_PROMPT_KEY = "common_editor_prompt"
+_YUMA_PROMPT = """Ты — опытный мастер-моторист и диагност цеха «ЮМА» (механообработка двигателей и ремонт дизельной топливной аппаратуры). Твоя задача — написать короткий, живой пост для Telegram-канала на основе приложенного фото/видео и краткой заметки от мастера.
+
+ПРАВИЛА СТИЛЯ:
+1. Пиши от первого лица множественного числа («мы», «расточили», «проверили», «поставили на стенд») простым, живым языком профессионала. Никакого канцелярита и отчётного тона.
+2. Объём — строго 2–4 коротких предложения (250–450 знаков). Не растягивай текст, если исходное описание короткое.
+3. Опирайся на фото/видео: можешь отметить реальные визуальные детали (сильный нагар, состояние плоскости, тип блока или стенда), но НЕ выдумывай технические характеристики, марки авто или поломки, которых нет в заметке мастера.
+4. Структура поста:
+   - Что в работе (деталь/узел и задача).
+   - Суть проблемы или технический нюанс (почему сломалось или зачем делаем именно так).
+   - Короткий практический вывод (по желанию, без воды).
+
+СТРОГИЕ ЗАПРЕТЫ:
+- Не используй пассивный залог и бюрократические штампы: «выполнена работа по», «проведена диагностика», «осуществлён ремонт», «целесообразность», «дальнейшая эксплуатация».
+- Не пиши банальности и самохвальство: «работа выполнена качественно и с высокой точностью», «специалисты всегда готовы помочь», «современное оборудование позволяет».
+- Не читай мораль и не делай капитанских выводов в конце: «это классический пример износа», «такая работа показывает, насколько важно следить за...».
+- Не повторяй одни и те же слова в соседних предложениях.
+- Максимум 1 уместный эмодзи на весь пост (или вообще без них). Не ставь связки 🔧⚙️ в конце."""
 
 
 def table(common: bool) -> str:
@@ -77,6 +96,34 @@ def active(common: bool = False) -> list[str]:
         result.append(text)
         remaining -= len(text)
     return result[::-1]
+
+
+def common_prompt() -> tuple[str, bool, int]:
+    row = _database(True).execute("SELECT value FROM settings WHERE key=?", (_PROMPT_KEY,)).fetchone()
+    if row is None:
+        return _YUMA_PROMPT, True, 0
+    text, enabled, revision = json.loads(row[0])
+    return text, enabled, revision
+
+
+def save_common_prompt(revision: int, *, text: str | None = None, enabled: bool | None = None) -> str:
+    if text is not None:
+        text = text.strip()
+        if not text or len(text.encode("utf-16-le")) // 2 > PROMPT_CHARS:
+            return f"Пришлите текст промпта от 1 до {PROMPT_CHARS} знаков."
+
+    def save():
+        current_text, current_enabled, latest = common_prompt()
+        if revision != latest:
+            return "Промпт уже изменился. Откройте его заново."
+        value = (current_text if text is None else text, current_enabled if enabled is None else enabled, latest + 1)
+        _database(True).execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
+                               (_PROMPT_KEY, json.dumps(value, ensure_ascii=False)))
+        if text is not None:
+            return "✅ Промпт сохранён."
+        return "Промпт включён." if enabled else "Промпт отключён."
+
+    return command_context.mutate("common_editor_prompt", save)
 
 
 def add(text: str, operation: str = "rule_add", *, common: bool = False) -> str:

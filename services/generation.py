@@ -85,6 +85,13 @@ def build_system() -> str:
     if spaces.active_id() or spaces.INSTALLED and spaces.configured_root(spaces.root().db):
         name = spaces.CURRENT.get().name if spaces.active_id() else spaces.root().name
         s = s.replace(f"компании «{core.env('COMPANY', 'нашей компании')}»", f"компании «{name}»", 1)
+    if spaces.INSTALLED and editor_rules.mode(common=True)[0]:
+        prompt, enabled, _ = editor_rules.common_prompt()
+        if enabled:
+            s = s.replace(core.DEFAULT_POST_FORMAT, "", 1)
+            s += ("\n\nПромпт редакции для всех пространств. В вопросах роли, голоса, длины и формата "
+                  "он имеет приоритет над дополнительными правилами. Соблюдай базовые требования "
+                  "к достоверности.\n" + prompt)
     common_rules = editor_rules.active(common=True) if spaces.INSTALLED else []
     if common_rules:
         s += ("\n\nОбщие правила редакции для всех команд "

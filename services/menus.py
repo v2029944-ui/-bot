@@ -20,7 +20,8 @@ MANAGEMENT_ACTIONS = {
     "spaces", "space_add", "space", "space_fields", "space_edit", "space_save", "space_check",
     "spaces_archive", "space_archive", "space_restore", "space_apply",
 }
-COMMON_RULE_ACTIONS = {"common_rules", "common_rules_set", "common_rule_set", "common_add", "common_del"}
+COMMON_RULE_ACTIONS = {"common_rules", "common_rules_set", "common_rule_set", "common_add", "common_del",
+                       "common_prompt", "common_prompt_edit", "common_prompt_set"}
 PENDING_PAGE_SIZE = 8
 
 
@@ -102,10 +103,11 @@ def cancel_input(adapter, uid, payload):
     if "footer" in state:
         return post_footer.view()
     if "rule" in state:
-        if state["rule"] == "common":
+        rule_scope = state["rule"]
+        if rule_scope == "common" or isinstance(rule_scope, dict):
             if not core.is_global_admin(adapter, uid):
                 return "⛔ Общими правилами управляет главный администратор.", None
-            return rules_view(common=True)
+            return common_prompt_view() if isinstance(rule_scope, dict) else rules_view(common=True)
         return core.rules_view()
     if "member" in state:
         return core.people_view(adapter)
@@ -151,7 +153,8 @@ def rules_view(page=0, *, common=False) -> tuple[str, list]:
     offset = page * 40
     rows = list(reversed(core.db.execute(f"SELECT id,text,enabled,revision FROM {table} ORDER BY id DESC LIMIT 40 OFFSET ?", (offset,)).fetchall()))
     numbered = list(enumerate(rows, total - offset - len(rows) + 1))
-    body = "\n".join(f"{n}. {'' if r['enabled'] else '⏸ '}{r['text']}" for n, r in numbered) or "Пока пусто."
+    body = ("\n".join(f"{n}. {'' if r['enabled'] else '⏸ '}{r['text']}" for n, r in numbered)
+            or ("Дополнительных правил пока нет." if common else "Пока пусто."))
     if len(body.encode("utf-16-le")) // 2 > 3500:
         body = body.encode("utf-16-le")[:3500 * 2].decode("utf-16-le", errors="ignore") + "\n…"
     status = "применяются" if enabled else "отключены"
@@ -182,7 +185,22 @@ def rules_view(page=0, *, common=False) -> tuple[str, list]:
     label = f"⏸ Отключить {scope}" if enabled else f"▶️ Включить {scope}"
     buttons.append([(label, f"{prefix}rules_set:{int(not enabled)}:{revision}:{page}")])
     buttons.append([("➕ Добавить правило", f"{prefix}add")])
+    if common:
+        buttons.insert(0, [("📝 Промпт ЮМА", "m:common_prompt")])
     return text, buttons
+
+
+def common_prompt_view():
+    prompt, enabled, revision = editor_rules.common_prompt()
+    if enabled:
+        status = "применяется" if editor_rules.mode(common=True)[0] else "на паузе вместе с общими правилами"
+    else:
+        status = "отключён"
+    toggle = "⏸ Отключить промпт" if enabled else "▶️ Включить промпт"
+    rows = [[("✏️ Изменить промпт", f"m:common_prompt_edit:{revision}")],
+            [(toggle, f"m:common_prompt_set:{int(not enabled)}:{revision}")],
+            [("← Общие правила", "m:common_rules")]]
+    return f"Промпт ЮМА · {status}\n\n{prompt}", rows
 
 
 async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, list | None]:
@@ -363,6 +381,24 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
     if act == "rules":
         page = int(parts[2]) if len(parts) == 3 and parts[2].isdigit() and len(parts[2]) < 8 else 0
         return rules_view(page, common=common)
+    if common and act in ("prompt", "prompt_edit", "prompt_set"):
+        if act == "prompt":
+            return common_prompt_view()
+        number_parts = parts[2:]
+        if (len(number_parts) != (1 if act == "prompt_edit" else 2)
+                or not all(p.isascii() and p.isdecimal() and len(p) <= 18 for p in number_parts)):
+            return common_prompt_view()
+        prompt_revision = int(parts[-1])
+        if act == "prompt_set" and parts[2] in ("0", "1"):
+            result = editor_rules.save_common_prompt(prompt_revision, enabled=parts[2] == "1")
+            message, rows = common_prompt_view()
+            return f"{result}\n\n{message}", rows
+        if act == "prompt_edit" and prompt_revision == editor_rules.common_prompt()[2]:
+            spaces.select_for_user(uid, 0)
+            core.WAITING_RULE.add(key, {"prompt_revision": prompt_revision})
+            return f"Пришлите новый промпт одним сообщением, до {editor_rules.PROMPT_CHARS} знаков.", input_rows(adapter, uid)
+        message, rows = common_prompt_view()
+        return "Промпт уже изменился. Используйте актуальные кнопки.\n\n" + message, rows
     if act in ("rules_set", "rule_set"):
         expected = 6 if act == "rule_set" else 5
         number_parts = parts[2:]
@@ -577,6 +613,21 @@ async def save_rule_input(adapter, uid, text, common=False):
     return True
 
 
+async def save_prompt_input(adapter, uid, key, text, revision):
+    if text == "/cancel":
+        core.WAITING_RULE.discard(key)
+        await adapter.send_menu(uid, *common_prompt_view())
+        return True
+    result = editor_rules.save_common_prompt(revision, text=text)
+    if result.startswith("Пришлите"):
+        await adapter.send_menu(uid, result, input_rows(adapter, uid))
+    else:
+        core.WAITING_RULE.discard(key)
+        message, rows = common_prompt_view()
+        await adapter.send_menu(uid, f"{result}\n\n{message}", rows)
+    return True
+
+
 async def on_text(adapter: core.Adapter, user_id, text: str) -> bool:
     """Текст от участника или администратора: кнопки нижнего меню, текст нового правила, комментарий к посту, старые команды.
     True = сообщение обработано."""
@@ -614,14 +665,17 @@ async def on_text(adapter: core.Adapter, user_id, text: str) -> bool:
             return True
         return False
     key = (adapter.name, uid)
-    if core.WAITING_RULE.get(key) == "common":
+    rule_scope = core.WAITING_RULE.get(key)
+    if rule_scope == "common" or isinstance(rule_scope, dict):
         if not core.is_global_admin(adapter, uid):
             core.WAITING_RULE.discard(key)
             await adapter.notify(uid, "⛔ Общие правила меняет только главный администратор.")
             return True
         if t.startswith("/") and t != "/cancel":
-            await adapter.notify(uid, "Пришлите текст общего правила или нажмите «Отмена».")
+            await adapter.notify(uid, "Пришлите текст или нажмите «Отмена».")
             return True
+        if isinstance(rule_scope, dict):
+            return await save_prompt_input(adapter, uid, key, t, rule_scope["prompt_revision"])
         return await save_rule_input(adapter, uid, t, common=True)
     if spaces.in_management_only():
         await adapter.send_menu(uid, "Управление ботом", core.menu_for(adapter, uid))
