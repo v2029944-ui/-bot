@@ -33,7 +33,7 @@ def approval_rows(did, attempt, index):
     return [[("✅ Выбрать этот вариант", f"d:choose_{index}:{did}:{attempt}")],
             [("🔁 Заново", f"d:redo:{did}:{attempt}")],
             [("📎 Вложения", f"d:media_open_{index}:{did}:{attempt}")],
-            [("❌ Отклонить материал", f"d:del:{did}:{attempt}")]]
+            [("❌ Отклонить материал", f"d:del:{did}:{attempt}"), ("Закрыть", f"d:hide:{did}:{attempt}")]]
 
 
 def strip_review_labels(text, draft):

@@ -470,7 +470,7 @@ class Max(core.Adapter):
                            LEFT JOIN max_draft_recipient r ON r.mid=u.mid
                            WHERE d.status IN ('published','deleted','expired')
                            AND NOT EXISTS (SELECT 1 FROM max_ui_cleanup q WHERE q.mid=u.mid
-                                           AND q.op IN ('delete','delete_review','strip_review'))
+                                           AND q.op IN ('delete','delete_review','strip_review','hide_review'))
                            ORDER BY u.mid LIMIT ?""", (now, now, REVIEW_CLEANUP_BATCH))
         core.db.execute("""DELETE FROM max_ui_cleanup WHERE op='strip_draft' AND mid IN
                            (SELECT mid FROM max_ui_cleanup WHERE op='delete_review')""")
@@ -531,6 +531,7 @@ class Max(core.Adapter):
             return None
         actions.discard("source")
         actions.discard("video_analysis")
+        actions.discard("hide")
         actions = {action for action in actions if not review_media.PANEL_ACTION.fullmatch(action)}
         if actions == {"del", "ok", "change"} or (
                 len(actions) == 3 and {"del", "redo"} <= actions and any(re.fullmatch(r"choose_[0-9]+", action) for action in actions)):
@@ -551,7 +552,7 @@ class Max(core.Adapter):
         args: tuple = (now,)
         if review_mids:
             target = review_mids[:limit]
-            where += f" AND op='delete_review' AND mid IN ({','.join('?' for _ in target)})"
+            where += f" AND op IN ('delete_review','hide_review') AND mid IN ({','.join('?' for _ in target)})"
             args += tuple(target)
         rows = core.db.execute("SELECT * FROM max_ui_cleanup WHERE " + where + " ORDER BY created LIMIT ?",
                                (*args, limit)).fetchall()
@@ -560,13 +561,15 @@ class Max(core.Adapter):
             attempts = row["attempts"] + 1
             if op == "delete":
                 ok = await self._delete(mid, uid, queue_on_fail=False)
-            elif op in ("delete_review", "strip_review"):
+            elif op in ("delete_review", "strip_review", "hide_review"):
                 if loop.time() >= review_deadline:
                     continue
                 try:
                     async with asyncio.timeout_at(min(review_deadline, loop.time() + REVIEW_CLEANUP_TIMEOUT)):
                         if op == "delete_review":
                             ok = await self._delete_review_card(mid, uid)
+                        elif op == "hide_review":
+                            ok = await self._hide_review_card(mid, uid, last_attempt=attempts >= REVIEW_CLEANUP_ATTEMPTS)
                         else:
                             ok = await self._strip_admin_button({"mid": mid}, draft_buttons=True, queue_on_fail=False)
                 except TimeoutError:
@@ -576,6 +579,9 @@ class Max(core.Adapter):
                 elif op == "strip_review" and not ok and attempts >= REVIEW_CLEANUP_ATTEMPTS:
                     log.warning("MAX не позволил убрать кнопки устаревшей карточки %s", mid)
                     ok = True
+                elif op == "hide_review" and not ok and attempts >= REVIEW_CLEANUP_ATTEMPTS:
+                    log.warning("MAX не позволил скрыть карточку %s", mid)
+                    ok = True  # leave its tracking intact so the administrator can try again
             elif op == "strip_participant":
                 ok = await self._strip_participant_menu(mid, uid)
                 if not ok and attempts >= REVIEW_CLEANUP_ATTEMPTS:
@@ -614,7 +620,7 @@ class Max(core.Adapter):
                  "AND NOT EXISTS (SELECT 1 FROM max_draft_recipient r WHERE r.mid=u.mid) "
                  "AND NOT EXISTS (SELECT 1 FROM max_approval_delivery a WHERE a.mid=u.mid))) "
                  "AND NOT EXISTS (SELECT 1 FROM max_ui_cleanup q WHERE q.mid=u.mid "
-                 "AND q.op IN ('delete','strip_draft','delete_review','strip_review')) ")
+                 "AND q.op IN ('delete','strip_draft','delete_review','strip_review','hide_review')) ")
         cursor = getattr(self, "_stale_cursor", "")
         rows = core.db.execute(stale + "AND u.mid>? ORDER BY u.mid LIMIT 20", (cursor,)).fetchall()
         if not rows and cursor:
@@ -749,7 +755,7 @@ class Max(core.Adapter):
         row = core.db.execute("""SELECT mid FROM max_approval_delivery
                                  WHERE did=? AND attempt=? AND uid=? AND slot=?""",
                               (did, attempt, str(uid), slot)).fetchone()
-        if not row:
+        if not row or not row["mid"]:
             return None
         mid = row["mid"]
         try:
@@ -805,7 +811,7 @@ class Max(core.Adapter):
                 WHERE u.did=? AND u.attempt<=? AND u.mid NOT IN ({placeholders})
                 AND (EXISTS (SELECT 1 FROM max_draft_recipient r WHERE r.mid=u.mid AND r.uid=?)
                   OR EXISTS (SELECT 1 FROM max_approval_delivery a WHERE a.mid=u.mid AND a.uid=?))
-                AND NOT EXISTS (SELECT 1 FROM max_ui_cleanup q WHERE q.mid=u.mid AND q.op='strip_review')""",
+                AND NOT EXISTS (SELECT 1 FROM max_ui_cleanup q WHERE q.mid=u.mid AND q.op IN ('strip_review','hide_review'))""",
             (did, attempt, *mids, uid, uid))]
         core.db.executemany("INSERT OR REPLACE INTO max_draft_recipient(mid,uid) VALUES(?,?)",
                             [(mid, uid) for mid in mids])
@@ -822,6 +828,50 @@ class Max(core.Adapter):
                 await self._process_ui_cleanup(review_mids=old)
             except Exception:
                 log.warning("не удалось сразу удалить предыдущие карточки черновика %s", did, exc_info=True)
+
+    async def _hide_review_card(self, mid, uid, *, last_attempt):
+        result = await self._delete_review_card(mid, uid)
+        if result is True or (result is False and not last_attempt):
+            return result
+        try:
+            await self._edit_menu_message(mid, {"text": "Карточка закрыта. Пост доступен в «На проверке».",
+                                                "attachments": []}, None)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 404:
+                return False
+        except (httpx.RequestError, MaxOperationRejected):
+            return False
+        self._forget_deleted_ui(mid, uid)
+        return True
+
+    async def _hide_review(self, uid, did, attempt, pressed):
+        lock = self._send_locks.setdefault(f"approval:{did}:{uid}", asyncio.Lock())
+        async with lock:
+            draft = core.get(did)
+            if not pressed or not core.can_manage_draft(self, uid, draft):
+                return
+            rows = core.db.execute("""SELECT u.mid,u.attempt FROM max_draft_ui u
+                                     WHERE u.did=? AND u.attempt<=?
+                                     AND (EXISTS (SELECT 1 FROM max_draft_recipient r WHERE r.mid=u.mid AND r.uid=?)
+                                       OR EXISTS (SELECT 1 FROM max_approval_delivery a
+                                                  WHERE a.did=u.did AND a.attempt=u.attempt AND a.uid=? AND a.mid=u.mid))
+                                     ORDER BY u.attempt DESC,u.mid""", (did, attempt, str(uid), str(uid))).fetchall()
+            if not any(row["mid"] == pressed and row["attempt"] == attempt for row in rows):
+                return
+            mids = [row["mid"] for row in rows]
+            now = time.time()
+            if draft["attempts"] == attempt and draft["status"] in ("pending", "publishing", "regenerating"):
+                options = json.loads(draft.get("candidates") or "[]")
+                slots = [index for index, option in enumerate(options) if option.get("post")] if options else [-1]
+                # An empty message ID acknowledges delivery without restoring a card after a restart.
+                core.db.executemany("""INSERT OR REPLACE INTO max_approval_delivery(did,attempt,uid,slot,mid,created)
+                                        VALUES(?,?,?,?,'',?)""", [(did, attempt, str(uid), slot, now) for slot in slots])
+            core.db.executemany("""INSERT OR IGNORE INTO max_ui_cleanup(op,mid,uid,next_try,created)
+                                    VALUES('hide_review',?,?,?,?)""", [(mid, str(uid), now, now) for mid in mids])
+            core.db.executemany("DELETE FROM max_ui_cleanup WHERE mid=? AND op IN ('delete','delete_review','strip_review','strip_draft')",
+                                [(mid,) for mid in mids])
+            core.db.commit()
+            await self._process_ui_cleanup(review_mids=mids)
 
     async def send_for_approval(self, approver, did, photo, post, silent=False, video=None, media=None, resume=False):
         lock = self._send_locks.setdefault(f"approval:{did}:{approver}", asyncio.Lock())
@@ -844,6 +894,9 @@ class Max(core.Adapter):
         d = require_access()
         n = d["attempts"]
         expected_attempt = n
+        if resume and core.db.execute("""SELECT 1 FROM max_approval_delivery
+                                        WHERE did=? AND attempt=? AND uid=? AND mid=''""", (did, n, str(approver))).fetchone():
+            return
         settings = post_footer.for_draft(did)
         unpublished = not core._parse_marks(d.get("published_to")) and d.get("publish_progress") in (None, "", "{}")
         if unpublished:
@@ -1452,6 +1505,12 @@ class Max(core.Adapter):
             await self.reject_participant_callback(cb)
             return
         pressed = ((cb.get("message") or {}).get("body") or {}).get("mid")
+        if isinstance(payload, str) and (hide := re.fullmatch(r"d:hide:([0-9]{1,19}):([0-9]{1,19})", payload)):
+            await self.answer_callback(cb, notification=None)
+            hidden_did, hidden_attempt = map(int, hide.groups())
+            if max(hidden_did, hidden_attempt) <= 2**63 - 1:
+                await self._hide_review(uid, hidden_did, hidden_attempt, pressed)
+            return
         payload, key = max_actions.screen_action(uid, payload, pressed)
         if key:
             inserted = core.db.execute("INSERT OR IGNORE INTO command_results VALUES(?,?,?,?)",

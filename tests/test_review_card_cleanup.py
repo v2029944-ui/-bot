@@ -1,10 +1,12 @@
 import asyncio
 import json
+import time
+from pathlib import Path
 
 import httpx
 import pytest
 from conftest import run
-from test_admin_menu_button import Api, make
+from test_admin_menu_button import Api, buttons, make
 
 import core
 import max_
@@ -48,6 +50,82 @@ def track(mid, did, attempt=1, uid=None):
     if uid is not None:
         core.db.execute("INSERT INTO max_draft_recipient VALUES (?,?)", (mid, uid))
     core.db.commit()
+
+
+@pytest.mark.parametrize("published_to", ["", "max"])
+def test_close_hides_only_this_admins_card_and_preserves_draft_across_recovery(png, monkeypatch, published_to):
+    async def scenario():
+        api = ReviewApi()
+        adapter = make(api)
+        core.ADAPTERS["max"] = adapter
+        adapter.admins.append("2")
+        photo = core.save_photo(png)
+
+        async def upload(path):
+            return "photo-token"
+
+        monkeypatch.setattr(adapter, "_upload_image", upload)
+        try:
+            add_draft(101)
+            core._set(101, photo=photo, created=time.time(), published_to=published_to,
+                      video_analysis='{"test-video":{"summary":"Сводка"}}')
+            before = core.get(101)
+            await adapter.send_for_approval("1", 101, photo, before["post"], resume=True)
+            await adapter.send_for_approval("2", 101, photo, before["post"], resume=True)
+            before = core.get(101)
+            payload = next(b["payload"] for b in buttons(api.messages["m1"]) if b["text"] == "Закрыть")
+
+            async def close(uid, event):
+                await adapter.on_callback({"callback_id": event, "user": {"user_id": uid}, "payload": payload,
+                                           "message": {"body": {"mid": "m1"}}})
+
+            await close(2, "not-my-card")
+            assert not api.mids("DELETE")
+            await close(1, "hide")
+            assert api.mids("DELETE") == ["m1"] and set(api.messages) == {"m2"}
+            assert core.get(101) == before and Path(photo).is_file()
+            text, rows = core.pending_view(adapter, uid="1")
+            assert "Черновик" in text and any(p == "d:show:101:1" for row in rows for _, p in row)
+
+            core.startup()
+            assert core.db.execute("SELECT 1 FROM deferred WHERE did=101").fetchone() is None
+            await adapter.send_for_approval("1", 101, photo, before["post"], resume=True)
+            assert len(api.of("POST")) == 2
+            await core.on_action(adapter, "1", "show", 101, 1)
+            assert set(api.messages) == {"m2", "m3"} and core.get(101) == before
+            await close(1, "old-button")
+            assert set(api.messages) == {"m2", "m3"}
+        finally:
+            await adapter.http.aclose()
+
+    run(scenario())
+
+
+def test_close_hides_all_comparison_cards_and_clears_refused_message():
+    async def scenario():
+        api = ReviewApi()
+        adapter = make(api)
+        core.ADAPTERS["max"] = adapter
+        try:
+            add_draft(101, candidates=[{"model": "A", "post": "Вариант А"}, {"model": "B", "post": "Вариант Б"}])
+            before = core.get(101)
+            await adapter.send_for_approval("1", 101, None, before["post"], resume=True)
+            before = core.get(101)
+            api.delete_statuses["m1"] = 403
+            payload = next(b["payload"] for b in buttons(api.messages["m1"]) if b["text"] == "Закрыть")
+            await adapter.on_callback({"callback_id": "hide", "user": {"user_id": 1}, "payload": payload,
+                                       "message": {"body": {"mid": "m1"}}})
+            assert set(api.mids("DELETE")) == {"m1", "m2"}
+            assert api.messages == {"m1": {"text": "Карточка закрыта. Пост доступен в «На проверке».", "attachments": []}}
+            assert core.get(101) == before
+            core.startup()
+            assert core.db.execute("SELECT 1 FROM deferred WHERE did=101").fetchone() is None
+            await core.on_action(adapter, "1", "show", 101, 1)
+            assert {api.messages[mid]["text"] for mid in ("m3", "m4")} == {"Вариант А", "Вариант Б"}
+        finally:
+            await adapter.http.aclose()
+
+    run(scenario())
 
 
 @pytest.mark.parametrize("action", ["media_right_1", "media_remove_1", "media_replace_1", "media_add",
