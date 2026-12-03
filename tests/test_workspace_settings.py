@@ -1108,6 +1108,8 @@ def test_global_model_picker_applies_to_active_and_new_workspaces(runtime, monke
         ops.set_setting("model_comparison", old_selection)
         assert not comparison.config()["enabled"]
         assert "главный администратор" in run(core.on_menu(own, "11", "m:compare_pick"))[0]
+        assert "главный администратор" in run(core.on_menu(own, "11", "m:luna_reasoning:low"))[0]
+        assert comparison.luna_reasoning() == "none"
         assert run(core.on_menu(own, "1", "m:compare_set:0"))[1] == [
             [("🤖 Модели генерации", "w:0:m:compare")]
         ]
@@ -1125,17 +1127,21 @@ def test_global_model_picker_applies_to_active_and_new_workspaces(runtime, monke
         assert "главный администратор" in run(core.on_menu(core.ADAPTERS["max"], "11", save))[0]
     assert "сохранены для всех пространств" in run(core.on_menu(ad, "1", save))[0]
     assert "Настройки уже изменились" in run(core.on_menu(ad, "1", old_reset))[0]
+    assert "Luna включено" in run(core.on_menu(ad, "1", "m:luna_reasoning:low"))[0]
     c = spaces.get(create(ad, 33, -103)["id"])
     llm.reply = lambda system, text: comparison.MODEL.get()
     for space, uid in ((a, "11"), (b, "22"), (c, "33")):
         with spaces.enter(space):
             assert comparison.config()["models"] == PAIR
+            assert comparison.luna_reasoning() == "low"
+            assert ops.get_setting("luna_reasoning") == ""
             did = run(core.submit(core.ADAPTERS["max"], uid, "Автор", "Описание", png))
             assert core.get(did)["post"] == PAIR[0]
     assert len(llm.calls) == 6
     run(spaces.close())
     with spaces.enter(spaces.get(first["id"])):
         assert comparison.config()["models"] == PAIR
+        assert comparison.luna_reasoning() == "low"
         assert ops.get_setting("model_comparison") == old_selection
     _, models = run(core.on_menu(ad, "1", "m:compare"))
     reset = next(payload for row in models for label, payload in row if label == "Модель по умолчанию")
@@ -1153,6 +1159,8 @@ def test_models_open_from_service_as_one_global_max_menu(runtime, monkeypatch):
     ad, _ = runtime
     seed_service_only()
     api = Api()
+    monkeypatch.setattr(core, "PROVIDER", "openai")
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.aitunnel.ru/v1")
     monkeypatch.setattr(max_.Max, "send_menu", MAX_SEND_MENU)
     monkeypatch.setattr(comparison, "fetch_catalog", AsyncMock(return_value={name: INFO for name in PAIR}))
     core.db.execute("DELETE FROM max_ui")
@@ -1177,6 +1185,11 @@ def test_models_open_from_service_as_one_global_max_menu(runtime, monkeypatch):
         assert save.startswith("w:0:m:models_save:")
         await press(save, mid)
         assert comparison.config()["models"] == PAIR
+        enable = next(b["payload"] for b in buttons(api.messages[mid]) if b["text"] == "Включить рассуждение Luna")
+        assert enable == "w:0:m:luna_reasoning:low"
+        await press(enable, mid)
+        assert "Luna включено" in api.messages[mid]["text"]
+        assert any(b["payload"] == "w:0:m:luna_reasoning:none" for b in buttons(api.messages[mid]))
         assert any(b["payload"] == "w:0:m:service" for b in buttons(api.messages[mid]))
         assert len(api.of("POST")) == 1
 

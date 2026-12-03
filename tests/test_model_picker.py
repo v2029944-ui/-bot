@@ -10,8 +10,10 @@ import dialog_state
 import ops
 
 PAIR = ["gpt-6-luna", "gemini-2.5-flash-lite"]
+EDITORIAL_MODELS = ["gpt-5-mini", "claude-haiku-5.5", "gemini-3.5-flash-lite"]
 NAMES = [*PAIR, "gpt-4.1-mini", "gpt-4o-mini", "gpt-4.1-nano", "gemini-3.1-flash-lite",
-         "grok-4.20", "claude-haiku-4.5", "claude-opus-5.5", "gpt-6-astra-pro", "deepseek-v4-flash-vision-exp"]
+         *EDITORIAL_MODELS, "grok-4.20", "claude-haiku-4.5", "claude-opus-5.5", "gpt-6-astra-pro",
+         "deepseek-v4-flash-vision-exp"]
 CLIENT = httpx.AsyncClient
 INFO = {"modalities": {"input": ["text", "image"], "output": ["text"]}, "prompt_cost": 1, "completion_cost": 2}
 
@@ -198,8 +200,15 @@ def test_aitunnel_uses_luna_instead_of_previous_default_and_keeps_manual_selecti
     assert comparison.config()["models"] == [PAIR[1], "gpt-4.1-mini"]
 
 
-def test_luna_chat_request_disables_reasoning_on_aitunnel(catalog, monkeypatch):
+def test_luna_menu_changes_reasoning_idempotently_only_for_admins(mx, catalog, monkeypatch):
     monkeypatch.setenv("LLM_API_KEY", "test-key")
+    enable, disable = "m:luna_reasoning:low", "m:luna_reasoning:none"
+    text, rows = run(core.on_menu(mx, "5", "m:compare"))
+    assert "Luna выключено" in text
+    assert any(action == enable for row in rows for _, action in row)
+    assert "только администратору" in run(core.on_menu(mx, "9", enable))[0]
+    assert comparison.luna_reasoning() == "none"
+
     calls = []
 
     def handler(request):
@@ -208,8 +217,39 @@ def test_luna_chat_request_disables_reasoning_on_aitunnel(catalog, monkeypatch):
 
     monkeypatch.setattr(comparison.httpx, "AsyncClient", lambda **kw: CLIENT(transport=httpx.MockTransport(handler), **kw))
     assert run(core._openai("test", "test", "fake-image")) == "Проверили форсунку."
-    assert len(calls) == 1 and calls[0]["model"] == "gpt-6-luna" and calls[0]["reasoning_effort"] == "none"
+    for _ in range(2):
+        text, rows = run(core.on_menu(mx, "5", enable))
+        assert "Luna включено" in text
+        assert any(action == disable for row in rows for _, action in row)
+    assert ops.get_setting("luna_reasoning") == "low"
+    assert run(core._openai("test", "test", "fake-image")) == "Проверили форсунку."
+    assert "Luna выключено" in run(core.on_menu(mx, "5", disable))[0]
+    assert run(core._openai("test", "test", "fake-image")) == "Проверили форсунку."
+    assert [call["model"] for call in calls] == ["gpt-6-luna"] * 3
+    assert [call["reasoning_effort"] for call in calls] == ["none", "low", "none"]
+    assert [call["max_tokens"] for call in calls] == [1000, 2000, 1000]
+    assert all(call["messages"][1]["content"][0]["type"] == "image_url" for call in calls)
+
+
+@pytest.mark.parametrize("model", EDITORIAL_MODELS)
+def test_editorial_models_can_be_selected_and_receive_images(mx, catalog, monkeypatch, model):
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    open_picker(mx)
+    for name in PAIR:
+        check(mx, name, False)
+    check(mx, model, True)
+    assert "сохранены" in save(mx)[1][0]
+    calls = []
+
+    def handler(request):
+        calls.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Проверили форсунку."}}]})
+
+    monkeypatch.setattr(comparison.httpx, "AsyncClient", lambda **kw: CLIENT(transport=httpx.MockTransport(handler), **kw))
+    assert run(core._openai("test", "test", "fake-image")) == "Проверили форсунку."
+    assert len(calls) == 1 and calls[0]["model"] == model
     assert calls[0]["messages"][1]["content"][0]["type"] == "image_url"
+    assert calls[0].get("reasoning_effort") == ("minimal" if model == "gpt-5-mini" else None)
 
 
 def test_general_redo_switches_existing_post_to_new_single_model(mx, catalog, llm, png):

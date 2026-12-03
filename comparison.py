@@ -14,11 +14,12 @@ import spaces
 MODEL: contextvars.ContextVar[str | None] = contextvars.ContextVar("generation_model", default=None)
 MAX_MODELS = 4
 PAGE_SIZE = 8
-POLICY_VERSION = 3
+POLICY_VERSION = 4
 DEFAULT_MODEL = "gpt-6-luna"
 PREVIOUS_DEFAULT_MODEL = "gpt-4.1-mini"
 BUDGET_MODELS = frozenset({DEFAULT_MODEL, PREVIOUS_DEFAULT_MODEL, "gpt-4.1-nano", "gpt-4o-mini",
-                           "gemini-2.5-flash-lite", "gemini-3.1-flash-lite"})
+                           "gpt-5-mini", "gemini-2.5-flash-lite", "gemini-3.1-flash-lite",
+                           "gemini-3.5-flash-lite", "claude-haiku-5.5"})
 
 
 class Options(str):
@@ -80,7 +81,7 @@ def _save_config(c):
 
 def is_menu_action(action):
     return action in ("compare", "compare_toggle", "compare_set", "compare_default", "compare_refresh",
-                      "compare_pick", "models_set", "models_page", "models_save")
+                      "compare_pick", "models_set", "models_page", "models_save", "luna_reasoning")
 
 
 def _default_action(c):
@@ -102,6 +103,15 @@ def default_model():
 def budget_provider():
     import core
     return core.PROVIDER == "openai" and core.env("LLM_BASE_URL").rstrip("/") == "https://api.aitunnel.ru/v1"
+
+
+def luna_reasoning():
+    import ops
+    if budget_provider():
+        with spaces.enter(None):
+            if ops.get_setting("luna_reasoning") == "low":
+                return "low"
+    return "none"
 
 
 def request_model(model=None):
@@ -182,10 +192,16 @@ def view():
     c = config()
     models = c["models"] if c["enabled"] else []
     text = ("🤖 Модели генерации\nДля всех пространств\n\n" + ("\n".join(models) if models else f"По умолчанию: {default_model()}") +
-            "\n\nДоступны GPT-6 Luna, компактные GPT mini/nano и Gemini Flash Lite. " +
-            f"Один материал — {len(models) or 1} запрос(а) генерации. "
-            "Одна модель — обычный пост; несколько — варианты для выбора перед публикацией.")
+            f"\n\nОдин материал — {len(models) or 1} запрос(а) генерации. "
+            "При выборе нескольких моделей бот подготовит отдельный вариант поста от каждой.")
     rows = [[("☑ Выбрать модели", "m:compare_pick")], [("⭐ Рекомендованная пара", "m:compare_refresh")]]
+    if budget_provider():
+        if luna_reasoning() == "low":
+            text += "\n\nРассуждение Luna включено на уровне low."
+            rows.append([("Выключить рассуждение Luna", "m:luna_reasoning:none")])
+        else:
+            text += "\n\nРассуждение Luna выключено."
+            rows.append([("Включить рассуждение Luna", "m:luna_reasoning:low")])
     if models:
         rows.append([("Модель по умолчанию", _default_action(c))])
     if spaces.INSTALLED:
@@ -278,6 +294,11 @@ async def _menu(toggle=False, enabled=None, refresh=False, *, adapter=None, uid=
         picker_state()[key] = state
         return result
     picker_state().pop(key, None)
+    if action in ("m:luna_reasoning:low", "m:luna_reasoning:none") and budget_provider():
+        import ops
+        with spaces.enter(None):
+            ops.set_setting("luna_reasoning", action.rsplit(":", 1)[1])
+        return view()
     if action and action.startswith("m:compare_default:"):
         if not current["enabled"] or action != _default_action(current):
             text, rows = view()
