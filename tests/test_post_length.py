@@ -59,6 +59,14 @@ def test_few_facts_override_minimum_even_in_saved_style(monkeypatch, llm, length
     assert len(llm.calls) == 1
 
 
+def test_generation_requests_grammar_review_in_the_same_call(llm):
+    run(core.generate_post("", "Проверели форсунок на стенди", comment="Оставь термин «форсунка»."))
+    assert len(llm.calls) == 1
+    prompt = llm.calls[0]["system"]
+    assert "проверь орфографию, пунктуацию, падежи и согласование слов" in prompt.lower()
+    assert "сохрани технические термины, факты и живой тон" in prompt
+
+
 @pytest.mark.parametrize("failure", ["llm", "delivery"])
 def test_length_failure_preserves_previous_draft(mx, llm, png, monkeypatch, failure):
     did = draft(mx, png)
