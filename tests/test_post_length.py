@@ -25,8 +25,8 @@ def test_change_menu_length_and_back_do_not_regenerate(mx, llm, png):
     assert len(llm.calls) == 1 and core.get(did)["attempts"] == 1
 
 
-@pytest.mark.parametrize("length,bounds", [("short", "150–300"), ("medium", "300–800"), ("long", "800–1500")])
-def test_length_regenerates_only_this_post_and_persists(mx, llm, png, length, bounds):
+@pytest.mark.parametrize("length,limit", [("short", "до 200"), ("medium", "до 450"), ("long", "до 800")])
+def test_length_regenerates_only_this_post_and_persists(mx, llm, png, length, limit):
     mx.approvers.append("6")
     did = draft(mx, png)
     other = draft(mx, png)
@@ -36,16 +36,27 @@ def test_length_regenerates_only_this_post_and_persists(mx, llm, png, length, bo
     after = core.get(did)
     assert after["post_length"] == length and after["attempts"] == 2
     assert after["photo"] == before["photo"] and after["post"] == llm.reply
-    assert bounds in llm.calls[-1]["system"] and "не выдумывай" in llm.calls[-1]["system"]
+    assert limit in llm.calls[-1]["system"] and "игнорируй любой минимум" in llm.calls[-1]["system"]
     assert core.get(other)["post_length"] == "" and core.get(other)["attempts"] == 1
     assert {a[1] for a in mx.sent("approval")} == {"5"}
     assert not mx.sent("publish")
     assert "устаревший" in run(core.on_action(mx, "5", "okyes", did, 1))[1]
     run(core.on_action(mx, "5", "regen", did, 2))
-    assert bounds in llm.calls[-1]["system"]
+    assert limit in llm.calls[-1]["system"]
     run(core._regenerate(mx, "5", did, comment="Добавь акцент на результате"))
-    assert bounds in llm.calls[-1]["system"]
+    assert limit in llm.calls[-1]["system"]
     assert core.get(did)["post_length"] == length
+
+
+@pytest.mark.parametrize("length", ["", "long"])
+def test_few_facts_override_minimum_even_in_saved_style(monkeypatch, llm, length):
+    monkeypatch.setattr(core, "build_system", lambda: "Редакция просит не менее 250 знаков и строго 4 предложения.")
+    llm.reply = "Проверили форсунку."
+    assert run(core.generate_post("", llm.reply, post_length=length)) == llm.reply
+    system = llm.calls[-1]["system"]
+    assert system.index("не менее 250") < system.index("игнорируй любой минимум")
+    assert "достаточно одного предложения" in system
+    assert len(llm.calls) == 1
 
 
 @pytest.mark.parametrize("failure", ["llm", "delivery"])

@@ -170,7 +170,7 @@ MAX_EMPLOYEES=ID_СОТРУДНИКА_1,ID_СОТРУДНИКА_2
 LLM_PROVIDER=openai
 LLM_API_KEY=ВАШ_КЛЮЧ_НЕЙРОСЕТИ
 LLM_BASE_URL=https://api.aitunnel.ru/v1
-MODEL=gpt-4.1-mini
+MODEL=gpt-6-luna
 LLM_VISION=1
 COMPANY=Название компании
 

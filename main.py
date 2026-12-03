@@ -6,6 +6,7 @@ import signal
 from dotenv import load_dotenv
 
 load_dotenv()
+import comparison  # noqa: E402
 import configuration  # noqa: E402
 import core  # noqa: E402  (после load_dotenv, чтобы подхватить настройки)
 import max_actions  # noqa: E402
@@ -112,7 +113,6 @@ async def main():
         raise SystemExit(problem)
     if core.PROVIDER == "anthropic" and not os.getenv("ANTHROPIC_API_KEY"):
         raise SystemExit("Не задан ANTHROPIC_API_KEY (LLM_PROVIDER=anthropic)")
-    log.info("Нейросеть: %s / %s", core.PROVIDER, core.MODEL)
     if not os.getenv("MAX_TOKEN"):
         raise SystemExit("Для приёма и согласования нужен MAX_TOKEN")
     primary = spaces.configured_root(core.db)
@@ -143,6 +143,9 @@ async def main():
     if ap and core.ADAPTERS[ap].publish_only:
         raise SystemExit(f"APPROVAL_PLATFORM={ap}: этот мессенджер работает только на публикацию")
     spaces.install()
+    config = comparison.config()
+    models = config["models"] if config["enabled"] else [comparison.default_model()]
+    log.info("Нейросеть: %s / %s", core.PROVIDER, ", ".join(models))
     core.startup()
     await core.announce_start()
     await ops.announce_update_result()

@@ -77,16 +77,23 @@ def save_video(data: bytes, filename: str = "") -> tuple[str, str]:
         raise core.BadImage(f"Видео больше {core.MAX_VIDEO_INPUT_BYTES // 1024 // 1024} МиБ")
     ext = Path(filename).suffix.lower()
     path = core.VIDEOS / f"{uuid.uuid4().hex}{ext if ext in core._VIDEO_EXT else '.mp4'}"
-    output = core.VIDEOS / f"{uuid.uuid4().hex}.mp4"
-    path.write_bytes(data)
     try:
-        dur, has_video = core._probe(path)
-        if dur is None or not has_video:
-            raise core.BadImage("Не получилось открыть файл — это не видео")
-        if dur > core.MAX_VIDEO_SEC:
-            raise core.BadImage(f"Видео длиннее {core.MAX_VIDEO_SEC} с")
-        # В Telegram sendVideo поддерживает MPEG4. Нормализуем также MOV/HEVC
-        # с телефонов: одинаковый MP4/H.264 отправляется в оба канала.
+        path.write_bytes(data)
+        return _encode_video(path)
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def _encode_video(path: Path, rotation: str = "") -> tuple[str, str]:
+    dur, has_video = core._probe(path)
+    if dur is None or not has_video:
+        raise core.BadImage("Не получилось открыть файл — это не видео")
+    if dur > core.MAX_VIDEO_SEC:
+        raise core.BadImage(f"Видео длиннее {core.MAX_VIDEO_SEC} с")
+    # Уже подготовленное видео поворачиваем в текущем разрешении.
+    filters = rotation or "scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"
+    output = core.VIDEOS / f"{uuid.uuid4().hex}.mp4"
+    try:
         # Оставляем запас под аудио и контейнер в лимите готового файла.
         rate = max(32, int(core.MAX_VIDEO_BYTES * 8 * 0.9 / max(1, dur) / 1000) - 128)
         try:
@@ -94,7 +101,7 @@ def save_video(data: bytes, filename: str = "") -> tuple[str, str]:
                 core._ffmpeg(), "-nostdin", "-hide_banner", "-loglevel", "error",
                 "-protocol_whitelist", "file", "-threads", "2", "-i", str(path),
                 "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
-                "-vf", "scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+                "-vf", filters,
                 "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-crf", "23",
                 "-maxrate", f"{rate}k", "-bufsize", f"{rate * 2}k",
                 "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
@@ -107,13 +114,28 @@ def save_video(data: bytes, filename: str = "") -> tuple[str, str]:
         if output.stat().st_size > core.MAX_VIDEO_BYTES:
             raise core.BadImage(f"После обработки видео больше {core.MAX_VIDEO_BYTES // 1024 // 1024} МБ")
         times = [dur * 0.15, dur * 0.5, dur * 0.85] if dur > 2 else [0.0]
-        sheet = core._contact_sheet(output, times)
-        path.unlink(missing_ok=True)
-        return str(output), sheet
+        return str(output), core._contact_sheet(output, times)
     except BaseException:
-        path.unlink(missing_ok=True)
         output.unlink(missing_ok=True)
         raise
+
+
+def rotate_attachment(kind: str, source: str, direction: str) -> tuple[str, str]:
+    if kind == "video":
+        filters = {"right": "transpose=clock", "left": "transpose=cclock", "half": "hflip,vflip"}
+        return _encode_video(Path(source), filters[direction])
+    turns = {"right": Image.Transpose.ROTATE_270, "left": Image.Transpose.ROTATE_90, "half": Image.Transpose.ROTATE_180}
+    output = core.PHOTOS / f"{uuid.uuid4().hex}.jpg"
+    try:
+        with Image.open(source) as original, ImageOps.exif_transpose(original) as oriented:
+            with oriented.transpose(turns[direction]) as rotated:
+                rotated.save(output, "JPEG", quality=88)
+    except BaseException as exc:
+        output.unlink(missing_ok=True)
+        if isinstance(exc, OSError):
+            raise core.BadImage("Не получилось повернуть фото") from exc
+        raise
+    return str(output), str(output)
 
 
 def draft_media(d: dict) -> list[dict]:

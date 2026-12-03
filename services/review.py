@@ -172,13 +172,13 @@ async def on_action(adapter: core.Adapter, user_id, action: str, did: int, attem
                 rows.insert(-1, [button("📎 Вложения", "media_open")])
             text = f"Изменить пост №{did}:"
         elif action == "length":
-            rows = [[button(f"{label} · {low}–{high} знаков", f"len_{name}")]
-                    for name, (label, low, high) in core.POST_LENGTHS.items()]
+            rows = [[button(f"{label} · до {min(limit, core.MAX_POST_CHARS)} знаков", f"len_{name}")]
+                    for name, (label, limit) in core.POST_LENGTHS.items()]
             rows.append([button("↩️ Назад", "change")])
             current = core.POST_LENGTHS.get(d.get("post_length"), ("По правилам редакции",))[0]
             scope = "варианты всеми моделями" if options and comparison.config()["enabled"] else "один новый вариант"
             text = (f"Длина поста №{did}: {current}.\nВыберите длину — бот подготовит {scope}. "
-                    "Размер примерный: если исходных фактов мало, текст будет короче.")
+                    "До указанного объёма. Если фактов мало, достаточно одного предложения.")
         elif options:
             await adapter.send_for_approval(str(user_id), did, d["photo"], d["post"], **core.media_kw(d))
             return False, ""

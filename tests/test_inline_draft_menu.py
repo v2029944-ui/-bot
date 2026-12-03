@@ -74,6 +74,12 @@ def test_attachment_panel_updates_same_card_and_restores_approval_buttons(monkey
         await click("media_open_1" if compare else "media_open")
         panel = {b["payload"] for b in buttons(api.messages[mid])}
         assert {f"d:{action}:{did}:1" for action in ("media_add", "media_replace_1", "media_remove_1")} <= panel
+        open_action = "media_open_1" if compare else "media_open"
+        await click(f"{open_action}_turn_1")
+        assert {b["payload"] for b in buttons(api.messages[mid]) if b["payload"].startswith("d:")} >= {
+            f"d:media_{direction}_1:{did}:1" for direction in ("left", "right", "half")
+        }
+        await click(open_action)
         await click("media_back_1" if compare else "back")
         assert buttons(api.messages[mid]) == approval_buttons
         assert len(api.of("POST")) == count and not api.of("DELETE")

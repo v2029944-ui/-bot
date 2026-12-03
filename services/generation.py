@@ -59,12 +59,12 @@ async def generate_post(photo: str, description: str, prev: str | None = None,
     try:
         system = core.build_system()
         if post_length:
-            label, low, high = core.POST_LENGTHS[post_length]
-            high = min(high, core.MAX_POST_CHARS, 3900)
-            low = min(low, high)
-            system += (f"\n\nДля этого поста редактор выбрал длину «{label}»: ориентир {low}–{high} символов. "
-                       "Этот выбор заменяет остальные пожелания о длине, но не правила достоверности. "
-                       "Если фактов мало, напиши короче: не выдумывай подробности и не добавляй воду.")
+            label, limit = core.POST_LENGTHS[post_length]
+            system += (f"\n\nДля этого поста редактор выбрал «{label}»: до {min(limit, core.MAX_POST_CHARS)} знаков. "
+                       "Используй этот ориентир вместо других пожеланий о длине.")
+        system += ("\n\nКоличество подтверждённых фактов определяет длину. "
+                   "Когда фактов мало, игнорируй любой минимум по знакам, предложениям и разделам. "
+                   "Если известен один факт, достаточно одного предложения. Не выдумывай детали и не повторяй факты ради объёма.")
         started = time.monotonic()
         try:
             out = await core._complete(system, text, b64)
@@ -156,6 +156,8 @@ async def _openai(system: str, text: str, b64: str | None) -> str:
         content.insert(0, {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
     payload = {"model": comparison.request_model(comparison.MODEL.get()), "messages": [{"role": "system", "content": system},
                                             {"role": "user", "content": content}]}
+    if payload["model"] == "gpt-6-luna":
+        payload["reasoning_effort"] = "none"
     headers = {"Authorization": f"Bearer {os.environ['LLM_API_KEY']}"}
     key = "max_tokens"
     async with httpx.AsyncClient(timeout=120) as c:
