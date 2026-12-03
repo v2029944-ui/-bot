@@ -6,6 +6,7 @@ import httpx
 import pytest
 from conftest import run
 from test_admin_menu_button import Api, buttons, make
+from test_review_card_cleanup import ReviewApi
 from test_video_and_modes import mp4 as mp4
 from test_workspace_settings import create
 from test_workspace_settings import runtime as runtime
@@ -41,7 +42,7 @@ def test_pending_actions_coalesce_by_button_and_recipient(suffix):
 
 def test_paid_check_runs_once_per_status_screen(llm):
     async def scenario():
-        api = Api()
+        api = ReviewApi()
         adapter = make(api)
         core.ADAPTERS["max"] = adapter
         try:
@@ -51,6 +52,8 @@ def test_paid_check_runs_once_per_status_screen(llm):
             await adapter.handle(press(check, "paid-1", status_mid))
             await adapter.handle(press(check, "paid-2", None))
             assert len(llm.calls) == 1
+            edited = next(body for _, _, params, body in api.of("PUT") if params["message_id"] == status_mid)
+            assert check not in [b["payload"] for b in buttons(edited)]
             await adapter.handle(press("m:status", "reopen"))
             new_mid = f"m{api.n}"
             fresh = next(b["payload"] for b in buttons(api.messages[new_mid]) if "(платно)" in b["text"])
@@ -65,7 +68,7 @@ def test_paid_check_runs_once_per_status_screen(llm):
 
 def test_repeated_regeneration_from_one_screen_does_not_retry_a_failed_request(llm, png, monkeypatch):
     async def scenario():
-        api = Api()
+        api = ReviewApi()
         adapter = make(api)
         core.ADAPTERS["max"] = adapter
 
@@ -83,6 +86,10 @@ def test_repeated_regeneration_from_one_screen_does_not_retry_a_failed_request(l
             await adapter.handle(press(regen, "repeated-regen", card))
             assert len(llm.calls) == 2
             assert core.get(did)["status"] == "pending" and core.get(did)["attempts"] == 1
+            remaining = [b["payload"] for b in buttons(api.messages[card])]
+            assert regen not in remaining
+            assert f"d:back:{did}:1" in remaining
+            assert {"type": "image", "payload": {"token": "photo-token"}} in api.messages[card]["attachments"]
         finally:
             await adapter.http.aclose()
 
