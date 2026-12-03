@@ -1,8 +1,10 @@
 """Редактирование фото и видео в существующем черновике."""
 import json
+import re
 import secrets
 from pathlib import Path
 
+import comparison
 import core
 import max_queue
 import ops
@@ -11,6 +13,7 @@ import spaces
 from services.media import discard_media, draft_attachments, prepare_attachment
 
 PROMPT = "Пришлите фото или видео одним сообщением."
+PANEL_ACTION = re.compile(r"media_(open|back)(?:_([0-9]{1,2}))?")
 
 
 async def on_action(adapter, uid, action, draft):
@@ -19,8 +22,19 @@ async def on_action(adapter, uid, action, draft):
     if core._parse_marks(draft.get("published_to")) or draft.get("publish_progress") not in (None, "", "{}"):
         return False, "Публикация уже началась. Вложения менять нельзя."
     did, attempt = draft["id"], draft["attempts"]
-    items = draft_attachments(draft)
-    if action == "media_open":
+    panel = PANEL_ACTION.fullmatch(action)
+    if panel:
+        mode, slot = panel.groups()
+        options = json.loads(draft.get("candidates") or "[]")
+        if slot is not None and (int(slot) >= len(options) or not options[int(slot)].get("post")):
+            return False, "Этот вариант недоступен."
+        if mode == "back":
+            if slot is None:
+                return False, "Откройте актуальную карточку поста."
+            await adapter.send_menu(str(uid), options[int(slot)]["post"], comparison.approval_rows(did, attempt, int(slot)))
+            return False, ""
+
+        items = draft_attachments(draft)
         lines = [f"Вложения поста №{did} · {len(items)} из {core.MAX_ALBUM_ITEMS}"]
         rows = []
         for number, item in enumerate(items, 1):
@@ -29,10 +43,12 @@ async def on_action(adapter, uid, action, draft):
                          (f"Удалить №{number}", f"d:media_remove_{number}:{did}:{attempt}")])
         if len(items) < core.MAX_ALBUM_ITEMS:
             rows.append([("➕ Добавить", f"d:media_add:{did}:{attempt}")])
-        rows.append([("← К посту", f"d:show:{did}:{attempt}")])
+        back = f"media_back_{slot}" if slot is not None else ("show" if options else "back")
+        rows.append([("← К посту", f"d:{back}:{did}:{attempt}")])
         await adapter.send_menu(str(uid), "\n".join(lines), rows)
         return False, ""
 
+    items = draft_attachments(draft)
     index: int | None = None
     if action != "media_add":
         verb, _, suffix = action.rpartition("_")
