@@ -80,7 +80,7 @@ def test_real_max_draft_input_cancel_keeps_post_and_restores_navigation(monkeypa
         await ad.on_callback({"user": {"user_id": 1}, "callback_id": "cancel", "payload": cancel})
         assert ("max", "1") not in getattr(core, state)
         assert core.get(did)["post"] == before["post"] and core.get(did)["status"] == "pending"
-        assert any(b["payload"] == f"d:show:{did}:1" for b in buttons(api.of("POST")[-1][3]))
+        assert any(b["payload"].startswith(f"d:show:{did}:1:") for b in buttons(api.of("POST")[-1][3]))
         await ad.http.aclose()
     run(scenario())
 

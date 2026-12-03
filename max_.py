@@ -1070,7 +1070,12 @@ class Max(core.Adapter):
                 titled = f"Пространство: {name}\n\n{text}"
             if len(titled.encode("utf-16-le")) // 2 <= 4000:
                 text = titled
-        buttons = [[{"type": "callback", "text": t, "payload": p} for t, p in row] for row in rows] if rows else None
+        buttons = None
+        if rows:
+            screen = secrets.token_urlsafe(6)
+            buttons = [[{"type": "callback", "text": t,
+                         "payload": f"{p}:{screen}" if (action := max_actions.SCREEN_ACTION.fullmatch(p)) and not action[2] else p}
+                        for t, p in row] for row in rows]
         if nav is None or str(nav["uid"]) != str(user_id):  # рассылка (напоминания и т. п.): обычное сообщение
             return await self._send({"user_id": user_id}, text, None, buttons, silent=silent, preflight=preflight)
         if nav.get("inline_mid") and buttons and preflight is None:
@@ -1377,28 +1382,39 @@ class Max(core.Adapter):
     async def _download_inner(self, att: dict, limit: int, what: str) -> bytes:
         """Скачивает вложение по ссылке из сообщения, не читая больше limit байт (защита памяти от огромных файлов)."""
         payload = att.get("payload") or {}
-        url = payload.get("url")
+        links = [payload["url"]] if payload.get("url") else []
         if what == "video":
             # payload.url у видео не является прямой ссылкой на файл.
             # Официальный getVideoAttachmentDetails: GET /videos/{videoToken}.
             token = payload.get("token")
             if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", token):
                 raise RuntimeError("MAX не передал корректный токен видео")
-            url = None
+            links = []
             for attempt in range(6):
                 details = await self.call("GET", f"/videos/{token}")
                 urls = details.get("urls") or {}
-                url = next((urls[k] for k in ("mp4_1080", "mp4_720", "mp4_480", "mp4_360", "mp4_240", "mp4_144")
-                            if urls.get(k)), None)
-                if url:
+                links = list(dict.fromkeys(urls[k] for k in ("mp4_1080", "mp4_720", "mp4_480", "mp4_360", "mp4_240", "mp4_144")
+                                           if isinstance(urls.get(k), str) and urls[k]))
+                if links:
                     break
                 if attempt < 5:
                     await asyncio.sleep(1.5)
-        if not url:
+        if not links:
             raise RuntimeError(f"MAX не передал ссылку для скачивания {what}")
-        async with httpx.AsyncClient(timeout=300) as c, c.stream("GET", url) as r:
+        async with httpx.AsyncClient(timeout=300, follow_redirects=what == "video", max_redirects=5) as client:
+            for url in links[:-1]:
+                try:
+                    return await self._download_bytes(client, url, limit)
+                except core.BadImage:
+                    continue  # this rendition is too large; try the next quality
+            return await self._download_bytes(client, links[-1], limit)
+
+    @staticmethod
+    async def _download_bytes(client, url, limit):
+        async with client.stream("GET", url) as r:
             r.raise_for_status()
-            if int(r.headers.get("content-length") or 0) > limit:
+            length = r.headers.get("content-length", "")
+            if length.isascii() and length.isdecimal() and int(length) > limit:
                 raise core.BadImage(f"Файл больше {limit // 1024 // 1024} МБ")
             buf = bytearray()
             async for chunk in r.aiter_bytes():
@@ -1435,6 +1451,15 @@ class Max(core.Adapter):
         if isinstance(payload, str) and payload and not core.is_admin(self, uid):
             await self.reject_participant_callback(cb)
             return
+        pressed = ((cb.get("message") or {}).get("body") or {}).get("mid")
+        payload, key = max_actions.screen_action(uid, payload, pressed)
+        if key:
+            inserted = core.db.execute("INSERT OR IGNORE INTO command_results VALUES(?,?,?,?)",
+                                       (key, "screen_action", "null", time.time())).rowcount
+            core.db.commit()
+            if not inserted:
+                await self.answer_callback(cb, notification=None)
+                return
         await self.answer_callback(cb)
         if not isinstance(payload, str):
             return  # payload не обязателен в официальной схеме Callback
@@ -1467,7 +1492,6 @@ class Max(core.Adapter):
             payload = ":".join(parts[:4])
         elif not review_inbox:
             self._clear_confirmation(uid)  # cancellation or another menu supersedes the prompt
-        pressed = ((cb.get("message") or {}).get("body") or {}).get("mid")  # сообщение, под которым нажали
         from services.menus import COMMON_RULE_ACTIONS, MANAGEMENT_ACTIONS
 
         global_menu = spaces.global_admin(uid) and not spaces.active_id() and (

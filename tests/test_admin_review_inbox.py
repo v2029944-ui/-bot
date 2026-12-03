@@ -127,18 +127,73 @@ def test_global_callbacks_open_matching_drafts_without_switching_inbox_route(run
     monkeypatch.setattr(max_.Max, "send_for_approval", show)
     run(ad.handle(callback(1, "w:0:m:pending:all")))
     inbox = api.of("POST")[-1][3]
+    actions = {button["payload"] for button in buttons(inbox)}
+    open_items = {action.rsplit(":", 1)[0]: action for action in actions if ":d:show:" in action}
     assert {"w:0:m:pending:all:0", f"w:{first.id}:d:show:1:1", f"w:{second.id}:d:show:1:1",
-            f"w:{second.id}:d:pubstatus:1:1"} <= {button["payload"] for button in buttons(inbox)}
+            f"w:{second.id}:d:pubstatus:1:1"} <= actions | open_items.keys()
     run(ad.handle(callback(1, "w:0:m:pending:all:0")))
     assert spaces.root().db.execute("SELECT sid FROM workspace_routes WHERE uid='1'").fetchone()[0] == first.id
     assert core.WAITING_EDIT[key] == (99, 2)
     with spaces.enter(first):
         assert core.WAITING_EDIT[key] == (1, 1)
 
-    run(ad.handle(callback(1, f"w:{second.id}:d:show:1:1")))
+    run(ad.handle(callback(1, open_items[f"w:{second.id}:d:show:1:1"])))
     assert opened == [(second.id, "1", 1, "Черновик второй команды")]
     run(ad.handle(callback(1, f"w:{second.id}:d:pubstatus:1:1")))
     assert second.name in api.of("POST")[-1][3]["text"]
+
+
+@pytest.mark.parametrize("global_view", [False, True])
+def test_inbox_opens_each_draft_once_until_the_list_is_reopened(runtime, monkeypatch, global_view):
+    import asyncio
+
+    ad, _ = runtime
+    team = spaces.get(create(ad)["id"])
+    draft(team.db, 1, "Первый черновик", 1)
+    draft(team.db, 2, "Второй черновик", 2)
+    api = ReviewApi()
+    connect(monkeypatch, api, [ad, team.memory["ADAPTERS"]["max"]])
+    core.db.execute("DELETE FROM max_ui")
+    team.db.execute("DELETE FROM max_ui")
+    core.db.commit()
+    team.db.commit()
+    uid = 1 if global_view else 11
+    inbox = "w:0:m:pending:all" if global_view else f"w:{team.id}:m:pending"
+
+    def card_count():
+        return sum(any(":d:ok:" in b["payload"] for b in buttons(c[3])) for c in api.of("POST"))
+
+    def action_for(mid, did):
+        return next(b["payload"] for b in buttons(api.messages[mid]) if f":d:show:{did}:1:" in b["payload"])
+
+    async def press(payload, mid, event_id):
+        event = callback(uid, payload, mid)
+        event["callback"]["callback_id"] = event_id
+        await ad.handle(event)
+
+    async def scenario():
+        await press(inbox, None, "first-list")
+        mid = f"m{api.n}"
+        first, second = action_for(mid, 1), action_for(mid, 2)
+        await asyncio.gather(*(press(first, mid, f"repeat-{n}") for n in range(4)))
+        await press(first, None, "repeat-after-message-disappeared")
+        assert card_count() == 1
+        await press(second, mid, "other-draft")
+        assert card_count() == 2
+
+        await press(inbox, None, "fresh-list")
+        refreshed = (ad if global_view else team.memory["ADAPTERS"]["max"])
+        with spaces.enter(None if global_view else team):
+            new_mid = refreshed._ui(f"review-inbox:{uid}" if global_view else uid)["menu"]
+        updated = action_for(new_mid, 1)
+        assert updated != first
+        await press(updated, new_mid, "reopen")
+        assert card_count() == 3
+
+    try:
+        run(scenario())
+    finally:
+        ad._ui_set("review-inbox:1", menu=None)
 
 
 def test_review_open_and_rapid_refresh_edit_one_message_even_when_delete_is_denied(runtime, monkeypatch, request):

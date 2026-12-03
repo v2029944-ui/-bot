@@ -32,7 +32,7 @@ def test_change_length_and_back_replace_buttons_under_post(monkeypatch, png, llm
             assert edit[2]["message_id"] == mid
             assert api.messages[mid]["text"] == original["text"]
             assert "text" not in edit[3]
-            assert any(b["payload"] == f"d:{expected}:{did}:1" for b in buttons(edit[3]))
+            assert any(b["payload"].split(":")[:4] == ["d", expected, str(did), "1"] for b in buttons(edit[3]))
             assert edit[3]["attachments"][0] == original["attachments"][0]
         assert len(api.of("POST")) == count and not api.of("DELETE")
         await adapter.http.aclose()
@@ -72,7 +72,7 @@ def test_attachment_panel_updates_same_card_and_restores_approval_buttons(monkey
         if not compare:
             await click("change")
         await click("media_open_1" if compare else "media_open")
-        panel = {b["payload"] for b in buttons(api.messages[mid])}
+        panel = {":".join(b["payload"].split(":")[:4]) for b in buttons(api.messages[mid])}
         assert {f"d:{action}:{did}:1" for action in ("media_add", "media_replace_1", "media_remove_1")} <= panel
         open_action = "media_open_1" if compare else "media_open"
         await click(f"{open_action}_turn_1")
