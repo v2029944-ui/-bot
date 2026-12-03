@@ -63,18 +63,21 @@ def config_problem() -> str | None:
     return None
 
 
-def enqueue(adapter, uid, did: int):
+def enqueue(adapter, uid, did: int, *, commit=True):
     core.db.execute("INSERT OR IGNORE INTO deferred(platform,uid,did,created) VALUES(?,?,?,?)",
                     (adapter.name, str(uid), did, time.time()))
-    core.db.commit()
+    if commit:
+        core.db.commit()
 
 
-async def flush_deferred(now: float | None = None) -> int:
+async def flush_deferred(now: float | None = None, *, did: int | None = None) -> int:
     """Повторяем доставку черновиков, в том числе оставшихся в старом режиме «Отложить»."""
     now = time.time() if now is None else now
+    sql = "SELECT * FROM deferred" + (" WHERE did=?" if did is not None else "")
+    args = (did,) if did is not None else ()
     # Legacy deliveries may target authors or revoked administrators. Reassign them
     # before reading the batch so current administrators receive them in this pass.
-    for r in core.db.execute("SELECT * FROM deferred").fetchall():
+    for r in core.db.execute(sql, args).fetchall():
         ad, d = core.ADAPTERS.get(r["platform"]), core.get(r["did"])
         if ad and d and d["status"] == "pending" and r["uid"] not in core.draft_recipients(d, ad):
             core.db.execute("DELETE FROM deferred WHERE platform=? AND uid=? AND did=?", (r["platform"], r["uid"], r["did"]))
@@ -82,7 +85,7 @@ async def flush_deferred(now: float | None = None) -> int:
                 enqueue(ad, recipient, d["id"])
             core.db.commit()
     done = 0
-    for r in core.db.execute("SELECT * FROM deferred").fetchall():
+    for r in core.db.execute(sql, args).fetchall():
         ad, d = core.ADAPTERS.get(r["platform"]), core.get(r["did"])
         key = (r["platform"], r["uid"], r["did"])
         if ad is None or not d or d["status"] in ("published", "deleted", "expired") or not core.can_manage_draft(ad, r["uid"], d):
@@ -108,6 +111,12 @@ async def flush_deferred(now: float | None = None) -> int:
             if not isinstance(exc, Exception):
                 raise
             log.warning("не удалось доставить отложенный черновик %s человеку %s", r["did"], r["uid"], exc_info=True)
+            continue
+        latest = core.get(d["id"])
+        if latest and latest["attempts"] != d["attempts"]:
+            core.db.execute("UPDATE deferred SET lease_until=0 WHERE platform=? AND uid=? AND did=? AND lease_until=?",
+                            (*key, lease))
+            core.db.commit()
             continue
         core.db.execute("DELETE FROM deferred WHERE platform=? AND uid=? AND did=? AND lease_until=?", (*key, lease))
         core.db.commit()

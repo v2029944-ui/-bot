@@ -10,6 +10,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageOps, UnidentifiedImageError
 
 import core
+import resources
 
 
 def caption_ok(text: str | None) -> bool:
@@ -72,8 +73,8 @@ def _contact_sheet(video: Path, times: list[float]) -> str:
 def save_video(data: bytes, filename: str = "") -> tuple[str, str]:
     """Сохраняет видео и склейку из трёх кадров (начало, середина, конец) для нейросети и превью.
     Возвращает (путь к видео, путь к картинке). Бросает BadImage, если это не видео или оно слишком большое/длинное."""
-    if len(data) > core.MAX_VIDEO_BYTES:
-        raise core.BadImage(f"Видео больше {core.MAX_VIDEO_BYTES // 1024 // 1024} МБ")
+    if len(data) > core.MAX_VIDEO_INPUT_BYTES:
+        raise core.BadImage(f"Видео больше {core.MAX_VIDEO_INPUT_BYTES // 1024 // 1024} МиБ")
     ext = Path(filename).suffix.lower()
     path = core.VIDEOS / f"{uuid.uuid4().hex}{ext if ext in core._VIDEO_EXT else '.mp4'}"
     output = core.VIDEOS / f"{uuid.uuid4().hex}.mp4"
@@ -86,6 +87,8 @@ def save_video(data: bytes, filename: str = "") -> tuple[str, str]:
             raise core.BadImage(f"Видео длиннее {core.MAX_VIDEO_SEC} с")
         # В Telegram sendVideo поддерживает MPEG4. Нормализуем также MOV/HEVC
         # с телефонов: одинаковый MP4/H.264 отправляется в оба канала.
+        # Оставляем запас под аудио и контейнер в лимите готового файла.
+        rate = max(32, int(core.MAX_VIDEO_BYTES * 8 * 0.9 / max(1, dur) / 1000) - 128)
         try:
             converted = subprocess.run([
                 core._ffmpeg(), "-nostdin", "-hide_banner", "-loglevel", "error",
@@ -93,6 +96,7 @@ def save_video(data: bytes, filename: str = "") -> tuple[str, str]:
                 "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
                 "-vf", "scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
                 "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-crf", "23",
+                "-maxrate", f"{rate}k", "-bufsize", f"{rate * 2}k",
                 "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
                 "-movflags", "+faststart", "-y", str(output),
             ], capture_output=True, timeout=300)
@@ -114,6 +118,32 @@ def save_video(data: bytes, filename: str = "") -> tuple[str, str]:
 
 def draft_media(d: dict) -> list[dict]:
     return json.loads(d.get("media") or "[]")
+
+
+def draft_attachments(d: dict) -> list[dict]:
+    """Вернуть вложения и для альбомов, и для прежних черновиков с одним файлом."""
+    if items := core.draft_media(d):
+        return items
+    if d.get("video"):
+        return [{"type": "video", "path": d["video"], "preview": d["photo"]}]
+    if d.get("photo"):
+        return [{"type": "image", "path": d["photo"], "preview": d["photo"]}]
+    return []
+
+
+def discard_media(result):
+    for path in result if isinstance(result, tuple) else (result,):
+        core._unlink(path)
+
+
+async def prepare_attachment(item):
+    if item["type"] == "video":
+        path, preview = await resources.media(core.save_video, item["data"], "video.mp4", discard=discard_media)
+    elif item["type"] == "image":
+        path = preview = await resources.media(core.save_photo, item["data"], discard=discard_media)
+    else:
+        raise core.BadImage("Пост может содержать только фото и видео")
+    return {"type": item["type"], "path": path, "preview": preview}
 
 
 def draft_files(d: dict) -> set[str]:

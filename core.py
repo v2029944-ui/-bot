@@ -200,6 +200,7 @@ CAPTION_ASK = ("📝 К фото или видео нужна короткая �
 
 # ---------- Видео ----------
 MAX_VIDEO_BYTES = int(configuration.number("MAX_VIDEO_MB", "49", 0.001, 49, integer=False) * 1024 * 1024)  # Telegram принимает от бота файлы до 50 МБ
+MAX_VIDEO_INPUT_BYTES = 100 * 1024 * 1024
 MAX_VIDEO_SEC = configuration.number("MAX_VIDEO_SEC", "180", 1, 3600)
 _VIDEO_EXT = {".mp4", ".mov", ".m4v", ".webm", ".mkv"}
 
@@ -273,6 +274,7 @@ BUSY = "⏳ Пост уже обрабатывается, подождите п�
 
 # ---------- «Править самому» ----------
 WAITING_EDIT = dialog_state.PendingMap(db, "edit")
+WAITING_MEDIA = dialog_state.PendingMap(db, "edit_media")
 WAITING_REJECT = dialog_state.PendingMap(db, "reject")
 MAX_POST_CHARS = configuration.number("MAX_POST_CHARS", "3900", 1, 3900)
 PARTIAL_EDIT_BLOCKED = "⚠️ Публикация уже началась. Сначала завершите её в остальных каналах; менять текст этого поста нельзя."

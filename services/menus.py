@@ -13,7 +13,7 @@ import editor_rules
 import ops
 import post_footer
 import spaces
-from services import monitoring, review
+from services import monitoring, review, review_media
 
 MANAGEMENT_ACTIONS = {
     "admin", "menu", "status", "check_llm", "inbox", "inretry", "upd", "updgo", "service", "channels",
@@ -27,7 +27,7 @@ PENDING_PAGE_SIZE = 8
 def input_snapshot(adapter, uid):
     key = (adapter.name, str(uid))
     state = {}
-    for name in ("WAITING", "WAITING_EDIT", "WAITING_REJECT"):
+    for name in ("WAITING", "WAITING_EDIT", "WAITING_REJECT", "WAITING_MEDIA"):
         value = getattr(core, name).get(key)
         if value is not None:
             state[name] = value
@@ -69,7 +69,7 @@ def input_rows(adapter, uid, renew=True):
 def clear_input(adapter, uid):
     key = (adapter.name, str(uid))
     dialog_state.PendingMap(core.db, "input_cancel").pop(key, None)
-    for name in ("WAITING", "WAITING_EDIT", "WAITING_REJECT"):
+    for name in ("WAITING", "WAITING_EDIT", "WAITING_REJECT", "WAITING_MEDIA"):
         getattr(core, name).pop(key, None)
     core.WAITING_RULE.discard(key)
     post_footer.WAITING.pop(key, None)
@@ -91,6 +91,9 @@ def cancel_input(adapter, uid, payload):
             or saved["snapshot"] != json.dumps(state, sort_keys=True)):
         return "Эта кнопка отмены устарела. Используйте кнопку под текущим запросом.", input_rows(adapter, uid, renew=False)
     clear_input(adapter, uid)
+    if "WAITING_MEDIA" in state:
+        media = state["WAITING_MEDIA"]
+        return "Правка вложений отменена.", [[("📨 Открыть пост", f"d:show:{media['did']}:{media['attempt']}")]]
     for name in ("WAITING_EDIT", "WAITING_REJECT", "WAITING"):
         pending = state.get(name)
         if pending is not None:
@@ -240,7 +243,7 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
     if not models:
         comparison.picker_state().pop((adapter.name, uid), None)
     dialog_state.PendingMap(core.db, "input_cancel").pop((adapter.name, uid), None)
-    for waiting in (core.WAITING, core.WAITING_EDIT, core.WAITING_REJECT):  # любой переход по меню отменяет ожидание текста
+    for waiting in (core.WAITING, core.WAITING_EDIT, core.WAITING_REJECT, core.WAITING_MEDIA):
         waiting.pop((adapter.name, uid), None)
     core.WAITING_RULE.discard((adapter.name, uid))
     post_footer.WAITING.pop((adapter.name, uid), None)
@@ -625,6 +628,13 @@ async def on_text(adapter: core.Adapter, user_id, text: str) -> bool:
         return True
     if t == "/cancel":
         dialog_state.PendingMap(core.db, "people_confirmation").pop(key, None)
+    if key in core.WAITING_MEDIA:
+        if t == "/cancel":
+            core.WAITING_MEDIA.pop(key, None)
+            await adapter.notify(uid, "Правка вложений отменена.")
+        else:
+            await adapter.notify(uid, review_media.PROMPT)
+        return True
     if key in post_footer.WAITING:
         if not core.is_admin(adapter, uid):
             post_footer.WAITING.pop(key, None)

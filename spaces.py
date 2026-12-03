@@ -167,7 +167,8 @@ def install():
         ad.base_approvers, ad.base_employees = [], []
     core.db = Database()
     core.DATA, core.PHOTOS, core.VIDEOS = Folder(), Folder("photos"), Folder("videos")
-    for name in ("ADAPTERS", "WAITING", "WAITING_EDIT", "WAITING_REJECT", "_HITS", "_RL_ALERT", "_ALERT_LAST", "LLM_STATE"):
+    for name in ("ADAPTERS", "WAITING", "WAITING_EDIT", "WAITING_REJECT", "WAITING_MEDIA",
+                 "_HITS", "_RL_ALERT", "_ALERT_LAST", "LLM_STATE"):
         original = getattr(core, name)
         root().memories[name] = original
         setattr(core, name, Mapping(name, original))
@@ -340,10 +341,21 @@ def clear_draft_inputs(uid, keep):
     cleared = False
     for sid, memory in memories.items():
         if sid != keep:
-            for name in ("WAITING", "WAITING_EDIT", "WAITING_REJECT"):
+            for name in ("WAITING", "WAITING_EDIT", "WAITING_REJECT", "WAITING_MEDIA"):
                 if memory[name].pop(key, None) is not None:
                     cleared = True
     return cleared
+
+
+def clear_media_input(uid):
+    import core
+
+    key = ("max", str(uid))
+    if INSTALLED:
+        for memory in [root().memories, *(space.memory for space in OPEN.values())]:
+            memory["WAITING_MEDIA"].pop(key, None)
+    else:
+        core.WAITING_MEDIA.pop(key, None)
 
 
 def archived_selection(uid):
@@ -417,7 +429,8 @@ def for_user(uid, continue_input=False):
             else:
                 memory, rules, allowed = {}, set(), False
             key = ("max", uid)
-            pending = any(key in memory.get(name, {}) for name in ("WAITING", "WAITING_EDIT", "WAITING_REJECT", "footer_waiting"))
+            pending = any(key in memory.get(name, {}) for name in
+                          ("WAITING", "WAITING_EDIT", "WAITING_REJECT", "WAITING_MEDIA", "footer_waiting"))
             workspace_form = sid == 0 and global_admin(uid) and (
                 uid in WAITING_CREATE or settings_state().get(key, {}).get("waiting"))
             if allowed and (pending or key in rules or (sid, uid) in WAITING_MEMBER or workspace_form):
@@ -452,7 +465,7 @@ def clear_menu_input(uid):
     import core
     key = ("max", uid)
     for memory in [root().memories, *(s.memory for s in OPEN.values())]:
-        for name in ("WAITING", "WAITING_EDIT", "WAITING_REJECT", "footer_waiting"):
+        for name in ("WAITING", "WAITING_EDIT", "WAITING_REJECT", "WAITING_MEDIA", "footer_waiting"):
             memory[name].pop(key, None)
     getattr(core.WAITING_RULE, "root", core.WAITING_RULE).discard(key)
     for space in OPEN.values():
@@ -472,7 +485,15 @@ def stamp(update):
     uid = str((message.get("sender") or {}).get("user_id"))
     if any(a.get("type") in ("image", "video") for a in body.get("attachments") or []):
         message = dict(message)
-        route_submission(message)
+        selected = root().db.execute("SELECT sid FROM workspace_routes WHERE uid=?", (uid,)).fetchone()
+        sid = selected["sid"] if selected else 0
+        memory = root().memories if not sid else OPEN[sid].memory if sid in OPEN else {}
+        waiting = memory.get("WAITING_MEDIA", {}).get(("max", uid))
+        if waiting:
+            # Freeze the edit intent before handing off to the material worker.
+            message.update(_space=sid, _media_edit=waiting)
+        else:
+            route_submission(message)
         return {**update, "message": message}
     if text in ("/menu", "/myspace", "/admin") and (global_admin(uid) or root().owner == uid or root().db.execute("SELECT 1 FROM workspaces WHERE owner=?", (uid,)).fetchone()):
         clear_menu_input(uid)
@@ -1101,7 +1122,7 @@ async def settings_save(adapter, uid, payload):
         for kind in ("max_confirmation", "confirmation_channels", "people_confirmation"):
             dialog_state.PendingMap(space.db, kind).clear()
         if row["owner"] != values[1]:
-            for kind in ("WAITING", "WAITING_EDIT", "WAITING_REJECT", "footer_waiting"):
+            for kind in ("WAITING", "WAITING_EDIT", "WAITING_REJECT", "WAITING_MEDIA", "footer_waiting"):
                 space.memory[kind].pop(("max", row["owner"]), None)
             space.waiting_rule.discard(("max", row["owner"]))
     core.refresh_people(root().adapters["max"])

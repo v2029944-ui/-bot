@@ -54,7 +54,7 @@ async def generate_post(photo: str, description: str, prev: str | None = None,
         text += f"\n\nПредыдущий вариант не подошёл:\n{prev}\n\nНапиши другой: иная подача и первая строка, те же факты."
     # LLM_VISION=0 — для моделей без поддержки картинок: пост пишется только по описанию
     b64 = None
-    if core.env("LLM_VISION", "1") != "0":
+    if photo and core.env("LLM_VISION", "1") != "0":
         b64 = base64.b64encode(await asyncio.to_thread(Path(photo).read_bytes)).decode()
     try:
         system = core.build_system()
