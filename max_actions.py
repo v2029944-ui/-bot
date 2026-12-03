@@ -32,7 +32,10 @@ core.db.commit()
 
 
 # These buttons should be used once per rendering, even if MAX emits distinct callback IDs.
-SCREEN_ACTION = re.compile(r"((?:w:[0-9]+:)?(?:d:show:[0-9]+:[0-9]+|m:(?:check_llm|updgo)))(?::([A-Za-z0-9_-]{8}))?")
+SCREEN_ACTION = re.compile(
+    r"((?:w:[0-9]+:)?(?:d:(?:show|regen|len_[a-z]+|video_use|media_add|media_replace_[0-9]+):[0-9]+:[0-9]+"
+    r"|m:(?:check_llm|updgo)))(?::([A-Za-z0-9_-]{8}))?"
+)
 
 
 def screen_action(uid, payload, mid):

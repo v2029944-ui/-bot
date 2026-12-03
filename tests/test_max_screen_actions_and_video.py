@@ -1,15 +1,19 @@
 import json
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from conftest import run
 from test_admin_menu_button import Api, buttons, make
 from test_video_and_modes import mp4 as mp4
+from test_workspace_settings import create
+from test_workspace_settings import runtime as runtime
 
 import core
 import max_actions
 import max_queue
+import spaces
 
 
 def press(action, event, mid="m1", uid=1):
@@ -55,6 +59,67 @@ def test_paid_check_runs_once_per_status_screen(llm):
             assert len(llm.calls) == 2
         finally:
             await adapter.http.aclose()
+
+    run(scenario())
+
+
+def test_repeated_regeneration_from_one_screen_does_not_retry_a_failed_request(llm, png, monkeypatch):
+    async def scenario():
+        api = Api()
+        adapter = make(api)
+        core.ADAPTERS["max"] = adapter
+
+        async def upload(path):
+            return "photo-token"
+
+        monkeypatch.setattr(adapter, "_upload_image", upload)
+        try:
+            did = await core.submit(adapter, "9", "Мастер", "Описание работы", png)
+            card = f"m{api.n}"
+            await adapter.handle(press(f"d:redo:{did}:1", "redo-menu", card))
+            regen = next(b["payload"] for b in buttons(api.messages[card]) if b["payload"].startswith(f"d:regen:{did}:1:"))
+            llm.reply = core.AmbiguousGeneration("Потерян ответ")
+            await adapter.handle(press(regen, "first-regen", card))
+            await adapter.handle(press(regen, "repeated-regen", card))
+            assert len(llm.calls) == 2
+            assert core.get(did)["status"] == "pending" and core.get(did)["attempts"] == 1
+        finally:
+            await adapter.http.aclose()
+
+    run(scenario())
+
+
+@pytest.mark.parametrize("action", ["media_add", "media_replace_1"])
+def test_repeated_attachment_button_does_not_invalidate_a_video_already_queued(runtime, png, action, monkeypatch):
+    root, _ = runtime
+    monkeypatch.setattr(type(root), "call", AsyncMock(return_value={}))
+    team = spaces.get(create(root)["id"])
+    with spaces.enter(team):
+        photo = core.save_photo(png)
+        team.db.execute("INSERT INTO drafts(id,platform,author_id,photo,post) VALUES(1,'max','9',?,'Черновик')", (photo,))
+        team.db.commit()
+    button = f"w:{team.id}:d:{action}:1:1:screen01"
+    material = {"update_type": "message_created", "message": {
+        "sender": {"user_id": 11}, "recipient": {"chat_type": "dialog"},
+        "body": {"mid": "video-input", "attachments": [{"type": "video", "payload": {"token": "video-token"}}]},
+    }}
+
+    async def scenario():
+        await root._handle_limited(press(button, "input", uid=11))
+        await root._handle_limited(material)
+        await root._handle_limited(press(button, "input-again", uid=11))
+        rows = core.db.execute("SELECT * FROM max_actions ORDER BY id").fetchall()
+        assert len(rows) == 2
+        commands = max_actions.Worker(root)
+        for row in rows:
+            core.db.execute("UPDATE max_actions SET state='processing' WHERE id=?", (row["id"],))
+            core.db.commit()
+            await commands.process(row)
+        queued = core.db.execute("SELECT payload FROM max_actions WHERE state='handoff'").fetchone()[0]
+        message = json.loads(queued)["message"]
+        assert message["_space"] == team.id and message["_media_edit"]["did"] == 1
+        with spaces.enter(team):
+            assert message["_media_edit"] == core.WAITING_MEDIA[("max", "11")]
 
     run(scenario())
 
