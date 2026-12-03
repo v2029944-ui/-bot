@@ -251,7 +251,9 @@ def test_management_panel_has_global_tools_and_separates_workspace_actions(runti
         "m:spaces", "m:pending:all:0", "m:common_rules", "m:service",
     }
     _, service = run(core.on_menu(ad, "1", "m:service"))
-    assert {payload for line in service for _, payload in line} == {"m:status", "m:inbox", "m:compare", "m:channels", "m:upd"}
+    assert {payload for line in service for _, payload in line} == {
+        "m:status", "m:inbox", "m:compare", "m:video_model", "m:channels", "m:upd",
+    }
     _, card = run(core.on_menu(ad, "1", f"m:space:{child['id']}"))
     assert {f"w:{child['id']}:m:{act}" for act in ("people", "post_settings")} <= {
         payload for line in card for _, payload in line

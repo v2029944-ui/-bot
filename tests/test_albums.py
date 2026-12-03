@@ -211,7 +211,8 @@ def test_old_database_migrates_without_losing_single_draft(tmp_path):
     conn.execute("INSERT INTO drafts VALUES(1,'max','9','Анна','Описание','old.jpg','Пост','pending',1,1)")
     conn.commit()
     conn.close()
-    code = "import core; d=core.get(1); assert d['post']=='Пост'; assert core.draft_media(d)==[]; assert core.media_kw(d)=={}"
+    code = ("import core; d=core.get(1); assert d['post']=='Пост'; assert core.draft_media(d)==[]; "
+            "assert core.media_kw(d)=={}; assert d['video_analysis']=='{}'")
     result = subprocess.run([os.sys.executable, "-c", code], env={**os.environ, "DATA_DIR": str(tmp_path)}, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
 

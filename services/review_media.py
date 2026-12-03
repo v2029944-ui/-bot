@@ -10,6 +10,7 @@ import max_queue
 import ops
 import resources
 import spaces
+from services import video_analysis
 from services.media import discard_media, draft_attachments, prepare_attachment, rotate_attachment
 
 PROMPT = "Пришлите фото или видео одним сообщением."
@@ -175,7 +176,7 @@ async def _save(adapter, uid, draft, items, new_files, waiting=None):
         revision = _next_revision(current)
         try:
             core._set(did, photo=photo, video=video, media=json.dumps(album), attempts=revision,
-                      revision_seq=revision, commit=False)
+                      revision_seq=revision, video_analysis=video_analysis.retained(current, items), commit=False)
             for recipient in core.draft_recipients(current, adapter):
                 ops.enqueue(adapter, recipient, did, commit=False)
             core.db.commit()

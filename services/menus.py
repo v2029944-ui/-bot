@@ -13,12 +13,12 @@ import editor_rules
 import ops
 import post_footer
 import spaces
-from services import monitoring, review, review_media
+from services import monitoring, review, review_media, video_analysis
 
 MANAGEMENT_ACTIONS = {
     "admin", "menu", "status", "check_llm", "inbox", "inretry", "upd", "updgo", "service", "channels",
     "spaces", "space_add", "space", "space_fields", "space_edit", "space_save", "space_check",
-    "spaces_archive", "space_archive", "space_restore", "space_apply",
+    "spaces_archive", "space_archive", "space_restore", "space_apply", "video_model", "video_model_set",
 }
 COMMON_RULE_ACTIONS = {"common_rules", "common_rules_set", "common_rule_set", "common_add", "common_del",
                        "common_prompt", "common_prompt_edit", "common_prompt_set"}
@@ -289,9 +289,14 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
             return core.SUBMISSION_HELP, None
         rows = [[("📊 Статус", "m:status"), ("📥 Очередь материалов", "m:inbox")]]
         if core.is_global_admin(adapter, uid):
-            rows += [[("🤖 Модели генерации", "m:compare")], [("Проверить каналы", "m:channels")],
+            rows += [[("🤖 Модели генерации", "m:compare"), ("🎬 Модель разбора видео", "m:video_model")],
+                     [("Проверить каналы", "m:channels")],
                      [("🔄 Обновить", "m:upd")]]
         return "Обслуживание", rows
+    if act in ("video_model", "video_model_set"):
+        if adapter.name != "max" or not core.is_global_admin(adapter, uid):
+            return "⛔ Модель разбора видео меняет главный администратор.", None
+        return video_analysis.model_menu(parts)
     if act == "channels":
         return await spaces.channels_menu(adapter, uid, parts)
     if act in ("post_settings", "rules", "rules_set", "rule_set", "del", "add") and not core.is_admin(adapter, uid):
