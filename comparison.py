@@ -28,6 +28,13 @@ class Options(str):
         return obj
 
 
+def approval_rows(did, attempt, index):
+    return [[("✅ Выбрать этот вариант", f"d:choose_{index}:{did}:{attempt}")],
+            [("🔁 Заново", f"d:redo:{did}:{attempt}")],
+            [("📎 Вложения", f"d:media_open_{index}:{did}:{attempt}")],
+            [("❌ Отклонить материал", f"d:del:{did}:{attempt}")]]
+
+
 def strip_review_labels(text, draft):
     text = spaces.strip_review_workspace_heading(text)
     if not text.startswith("Модель: "):

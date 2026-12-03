@@ -382,7 +382,7 @@ class Max(core.Adapter):
                             or body.get("mid") != prev["mid"]):
                         return True  # verified cleanup is limited to this participant's private message
             atts = []
-            admin_rows = []
+            shortcut_rows = []
             source_rows = []
             removed = False
             for att in body.get("attachments") or []:
@@ -391,7 +391,8 @@ class Max(core.Adapter):
                     if replacement is not None:
                         source_rows += [[b for b in row if spaces.payload(b).startswith("d:source:")]
                                         for row in payload["buttons"]]
-                        admin_rows += [[b for b in row if spaces.payload(b) == "m:admin"] for row in payload["buttons"]]
+                        shortcut_rows += [[b for b in row if spaces.payload(b) in ("m:admin", "w:0:m:pending:all")]
+                                          for row in payload["buttons"]]
                         continue
                     if participant_uid is not None:
                         rows = [[b for b in row if b.get("type") != "callback"] for row in payload["buttons"]]
@@ -411,7 +412,7 @@ class Max(core.Adapter):
             if replacement is not None:
                 rows = ([row for row in source_rows if row]
                         + spaces.namespace(replacement, getattr(self, "workspace_id", None))
-                        + [row for row in admin_rows if row])
+                        + [row for row in shortcut_rows if row])
                 if rows:
                     atts.append({"type": "inline_keyboard", "payload": {"buttons": rows}})
             edit: dict[str, Any] = {"attachments": atts}
@@ -430,7 +431,7 @@ class Max(core.Adapter):
             return True
         except Exception as exc:
             if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 404:
-                return True
+                return replacement is None
             if cached:
                 core.db.execute("DELETE FROM max_button_cache WHERE mid=?", (prev["mid"],))
                 core.db.commit()
@@ -525,7 +526,7 @@ class Max(core.Adapter):
         except (AttributeError, IndexError, KeyError, TypeError):
             return None
         actions.discard("source")
-        actions.discard("media_open")
+        actions = {action for action in actions if not review_media.PANEL_ACTION.fullmatch(action)}
         if actions == {"del", "ok", "change"} or (
                 len(actions) == 3 and {"del", "redo"} <= actions and any(re.fullmatch(r"choose_[0-9]+", action) for action in actions)):
             return str(uid)
@@ -842,10 +843,8 @@ class Max(core.Adapter):
                 option_post = comparison.strip_review_labels(option["post"], d) if unpublished else option["post"]
                 content = post_footer.render(option_post, "max", preview)
                 model_button = heading_button(f"Модель: {option['model']}")
-                rows = [[{"type": "callback", "text": "✅ Выбрать этот вариант", "payload": f"d:choose_{index}:{did}:{n}"}],
-                        [{"type": "callback", "text": "🔁 Заново", "payload": f"d:redo:{did}:{n}"}],
-                        [{"type": "callback", "text": "📎 Вложения", "payload": f"d:media_open:{did}:{n}"}],
-                        [{"type": "callback", "text": "❌ Отклонить материал", "payload": f"d:del:{did}:{n}"}]]
+                rows = [[{"type": "callback", "text": label, "payload": payload} for label, payload in row]
+                        for row in comparison.approval_rows(did, n, index)]
                 resp = await self._send({"user_id": approver}, content, photo, workspace_button + model_button + rows + inbox,
                                         silent=silent, video=video, media=media, preflight=require_access)
                 sent_mid = _mid(resp)
@@ -1040,6 +1039,8 @@ class Max(core.Adapter):
             if await self._strip_admin_button({"mid": nav["inline_mid"]}, replacement=buttons):
                 nav["sent_menu"] = True
                 return {"message": {"body": {"mid": nav["inline_mid"]}}}
+            if nav.get("media_panel"):
+                raise RuntimeError("Не удалось обновить кнопки под постом. Откройте карточку через «На проверке».")
             # Если сервис не разрешил правку, оставляем доступное отдельное меню.
         # Шаг меню: прошлое меню этого человека удаляется — остаётся одно. Кнопка «Меню админа» есть на всех
         # экранах, кроме самой главной страницы меню админа (там она не нужна, а на остальных — путь назад).
@@ -1444,12 +1445,14 @@ class Max(core.Adapter):
         elif pressed and payload.startswith("m:"):
             ctx["menu_source"] = pressed
         parts = payload.split(":")
-        if pressed and len(parts) == 4 and parts[0] == "d" and parts[1] in ("redo", "change", "length", "back"):
-            ctx["inline_mid"] = pressed
+        if pressed and len(parts) == 4 and parts[0] == "d":
+            ctx["media_panel"] = bool(review_media.PANEL_ACTION.fullmatch(parts[1]))
+            if ctx["media_panel"] or parts[1] in ("redo", "change", "length", "back"):
+                ctx["inline_mid"] = pressed
         token = _NAV.set(ctx)
         channel_token = publication.EXPECTED_CHANNELS.set(expected_channels)
         closure_token = publication.CLOSURE_SNAPSHOT.set(closure_snapshot)
-        if pressed and pressed == self._ui(uid)["menu"] and payload.startswith("d:"):
+        if pressed and pressed == self._ui(uid)["menu"] and payload.startswith("d:") and not ctx.get("inline_mid"):
             await self._delete(pressed, uid)
             self._ui_set(uid, menu=None)
             ctx["deleted"] = pressed
