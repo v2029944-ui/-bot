@@ -162,9 +162,16 @@ async def _openai(system: str, text: str, b64: str | None) -> str:
         content.insert(0, {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
     payload = {"model": comparison.request_model(comparison.MODEL.get()), "messages": [{"role": "system", "content": system},
                                             {"role": "user", "content": content}]}
+    max_tokens = 1000
     if payload["model"] == "gpt-6-luna":
-        payload["reasoning_effort"] = "none"
-    return await chat_completion(payload)
+        effort = comparison.luna_reasoning()
+        payload["reasoning_effort"] = effort
+        if effort == "low":
+            max_tokens = 2000
+    elif payload["model"] == "gpt-5-mini" and comparison.budget_provider():
+        payload["reasoning_effort"] = "minimal"
+        max_tokens = 2000
+    return await chat_completion(payload, max_tokens=max_tokens)
 
 
 async def chat_completion(payload: dict[str, Any], *, max_tokens: int = 1000, include_error_detail: bool = True) -> str:
