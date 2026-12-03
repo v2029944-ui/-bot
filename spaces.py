@@ -557,7 +557,7 @@ async def route_update(adapter, update):
         if payload.startswith("w:"):
             _, number, payload = payload.split(":", 2)
             sid = int(number)
-            update = {**update, "callback": {**cb, "payload": payload}}
+            update = {**update, "callback": {**cb, "payload": payload, "_button_payload": cb["payload"]}}
         if payload.startswith("d:source:"):
             await adapter.on_callback(update["callback"])
             return True

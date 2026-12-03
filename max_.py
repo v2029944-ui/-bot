@@ -365,22 +365,23 @@ class Max(core.Adapter):
             self._queue_ui_cleanup("strip_draft" if draft_buttons else "strip_admin", prev["mid"])
         return ok
 
-    async def _edit_buttons(self, prev, draft_buttons=False, replacement=None, use_cache=True, *, participant_uid=None):
-        """Убирает «Меню админа» из старого сообщения: правим клавиатуру, текст и вложения оставляем как были.
+    async def _edit_buttons(self, prev, draft_buttons=False, replacement=None, use_cache=True, *,
+                            private_uid=None, remove_payload=None):
+        """Правит клавиатуру сообщения с сохранением текста и вложений.
         По документации MAX вложения при правке заменяются целиком, поэтому передаём их заново (те же токены)."""
         cached = (core.db.execute("SELECT attachments FROM max_button_cache WHERE mid=?", (prev["mid"],)).fetchone()
-                  if use_cache and participant_uid is None else None)
+                  if use_cache and private_uid is None else None)
         try:
             if cached:
                 body = {"attachments": json.loads(cached[0]), "markup": True}
             else:
                 message = await self.call("GET", "/messages/" + quote(str(prev["mid"]), safe=""))
                 body = message["body"]
-                if participant_uid is not None:
+                if private_uid is not None:
                     recipient = message.get("recipient") or {}
-                    if (recipient.get("chat_type") != "dialog" or str(recipient.get("user_id")) != str(participant_uid)
+                    if (recipient.get("chat_type") != "dialog" or str(recipient.get("user_id")) != str(private_uid)
                             or body.get("mid") != prev["mid"]):
-                        return True  # verified cleanup is limited to this participant's private message
+                        return True
             atts = []
             shortcut_rows = []
             source_rows = []
@@ -394,7 +395,11 @@ class Max(core.Adapter):
                         shortcut_rows += [[b for b in row if spaces.payload(b) in ("m:admin", "w:0:m:pending:all")]
                                           for row in payload["buttons"]]
                         continue
-                    if participant_uid is not None:
+                    if remove_payload is not None:
+                        rows = [[b for b in row if b.get("type") != "callback" or b.get("payload") != remove_payload]
+                                for row in payload["buttons"]]
+                        removed = removed or rows != payload["buttons"]
+                    elif private_uid is not None:
                         rows = [[b for b in row if b.get("type") != "callback"] for row in payload["buttons"]]
                         removed = removed or rows != payload["buttons"]
                     else:
@@ -407,7 +412,7 @@ class Max(core.Adapter):
                     atts.append({"type": kind, "payload": {"token": payload["token"]}})
                 else:
                     return  # неизвестное вложение не удаляем при замене клавиатуры
-            if participant_uid is not None and not removed:
+            if private_uid is not None and not removed:
                 return True
             if replacement is not None:
                 rows = ([row for row in source_rows if row]
@@ -436,14 +441,22 @@ class Max(core.Adapter):
                 core.db.execute("DELETE FROM max_button_cache WHERE mid=?", (prev["mid"],))
                 core.db.commit()
                 return await self._edit_buttons(prev, draft_buttons, replacement, use_cache=False)
-            log.warning("не удалось убрать кнопку меню из сообщения %s", prev.get("mid"), exc_info=True)
+            log.warning("не удалось обновить кнопки сообщения %s", prev.get("mid"), exc_info=True)
 
     async def _strip_participant_menu(self, mid, uid):
         if core.is_admin(self, uid):
             return True
         lock = self._send_locks.setdefault("message:" + str(mid), asyncio.Lock())
         async with lock:
-            return await self._edit_buttons({"mid": mid}, participant_uid=uid)
+            return await self._edit_buttons({"mid": mid}, private_uid=uid)
+
+    async def _hide_consumed_button(self, mid, uid, payload):
+        lock = self._send_locks.setdefault("message:" + str(mid), asyncio.Lock())
+        try:
+            async with asyncio.timeout(3), lock:
+                await self._edit_buttons({"mid": mid}, private_uid=uid, remove_payload=payload)
+        except TimeoutError:
+            log.warning("не удалось вовремя убрать использованную кнопку из сообщения %s", mid)
 
     def _queue_terminal_review_cleanup(self):
         now = time.time()
@@ -1511,6 +1524,7 @@ class Max(core.Adapter):
             if max(hidden_did, hidden_attempt) <= 2**63 - 1:
                 await self._hide_review(uid, hidden_did, hidden_attempt, pressed)
             return
+        original_payload = cb.get("_button_payload", payload)
         payload, key = max_actions.screen_action(uid, payload, pressed)
         if key:
             inserted = core.db.execute("INSERT OR IGNORE INTO command_results VALUES(?,?,?,?)",
@@ -1520,6 +1534,8 @@ class Max(core.Adapter):
                 await self.answer_callback(cb, notification=None)
                 return
         await self.answer_callback(cb)
+        if key and pressed:
+            await self._hide_consumed_button(pressed, uid, original_payload)
         if not isinstance(payload, str):
             return  # payload не обязателен в официальной схеме Callback
         review_inbox = spaces.is_review_inbox(payload)

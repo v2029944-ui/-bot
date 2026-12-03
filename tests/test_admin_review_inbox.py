@@ -150,9 +150,11 @@ def test_inbox_opens_each_draft_once_until_the_list_is_reopened(runtime, monkeyp
     ad, _ = runtime
     team = spaces.get(create(ad)["id"])
     draft(team.db, 1, "Первый черновик", 1)
-    draft(team.db, 2, "Второй черновик", 2)
+    other = spaces.get(create(ad, 22, -102)["id"]) if global_view else team
+    second_id = 1 if global_view else 2
+    draft(other.db, second_id, "Второй черновик", 2)
     api = ReviewApi()
-    connect(monkeypatch, api, [ad, team.memory["ADAPTERS"]["max"]])
+    connect(monkeypatch, api, [ad, team.memory["ADAPTERS"]["max"], other.memory["ADAPTERS"]["max"]])
     core.db.execute("DELETE FROM max_ui")
     team.db.execute("DELETE FROM max_ui")
     core.db.commit()
@@ -163,8 +165,9 @@ def test_inbox_opens_each_draft_once_until_the_list_is_reopened(runtime, monkeyp
     def card_count():
         return sum(any(":d:ok:" in b["payload"] for b in buttons(c[3])) for c in api.of("POST"))
 
-    def action_for(mid, did):
-        return next(b["payload"] for b in buttons(api.messages[mid]) if f":d:show:{did}:1:" in b["payload"])
+    def action_for(mid, space, did):
+        prefix = f"w:{space.id}:d:show:{did}:1:"
+        return next(b["payload"] for b in buttons(api.messages[mid]) if b["payload"].startswith(prefix))
 
     async def press(payload, mid, event_id):
         event = callback(uid, payload, mid)
@@ -174,18 +177,29 @@ def test_inbox_opens_each_draft_once_until_the_list_is_reopened(runtime, monkeyp
     async def scenario():
         await press(inbox, None, "first-list")
         mid = f"m{api.n}"
-        first, second = action_for(mid, 1), action_for(mid, 2)
+        first, second = action_for(mid, team, 1), action_for(mid, other, second_id)
+        list_text = api.messages[mid]["text"]
         await asyncio.gather(*(press(first, mid, f"repeat-{n}") for n in range(4)))
         await press(first, None, "repeat-after-message-disappeared")
         assert card_count() == 1
+        edited = next(body for _, _, params, body in api.of("PUT") if params["message_id"] == mid)
+        remaining = [b["payload"] for b in buttons(edited)]
+        assert first not in remaining and second in remaining
+        assert edited["text"] == list_text
         await press(second, mid, "other-draft")
         assert card_count() == 2
+        if global_view:
+            remaining = buttons(api.messages[mid])
+            assert second not in [b["payload"] for b in remaining]
+            assert any(b["text"] == "🔄 Обновить список" for b in remaining)
+        else:
+            assert mid not in api.messages
 
         await press(inbox, None, "fresh-list")
         refreshed = (ad if global_view else team.memory["ADAPTERS"]["max"])
         with spaces.enter(None if global_view else team):
             new_mid = refreshed._ui(f"review-inbox:{uid}" if global_view else uid)["menu"]
-        updated = action_for(new_mid, 1)
+        updated = action_for(new_mid, team, 1)
         assert updated != first
         await press(updated, new_mid, "reopen")
         assert card_count() == 3
