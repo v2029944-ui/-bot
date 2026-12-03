@@ -5,7 +5,7 @@ import comparison
 import core
 import post_footer
 import spaces
-from services import publication
+from services import publication, review_media
 
 
 def approval_rows(did: int, attempt: int):
@@ -77,10 +77,16 @@ async def on_action(adapter: core.Adapter, user_id, action: str, did: int, attem
     if d["status"] != "pending":
         return True, "Этот пост уже обработан."
     if action == "show":  # из напоминания: показываем актуальный вариант, даже если пост уже пересоздали
+        if adapter.name == "max":
+            spaces.clear_media_input(user_id)
         await adapter.send_for_approval(str(user_id), did, d["photo"], d["post"], **core.media_kw(d))
         return False, ""
     if d["attempts"] != attempt:
         return True, "Это устаревший вариант. Используйте последнее сообщение с постом."
+    if adapter.name == "max":
+        spaces.clear_media_input(user_id)
+    if action.startswith("media_"):
+        return await review_media.on_action(adapter, user_id, action, d)
     options = json.loads(d.get("candidates") or "[]")
     if action.startswith("choose_"):
         index = action.removeprefix("choose_")
@@ -162,6 +168,8 @@ async def on_action(adapter: core.Adapter, user_id, action: str, did: int, attem
             rows = [[button("🔁 Заново", "redo"), button("✏️ С комментарием", "redoc")],
                     [button("✍️ Править самому", "edit"), button("📏 Длина поста", "length")],
                     [button("↩️ Назад", "back")]]
+            if adapter.name == "max":
+                rows.insert(-1, [button("📎 Вложения", "media_open")])
             text = f"Изменить пост №{did}:"
         elif action == "length":
             rows = [[button(f"{label} · {low}–{high} знаков", f"len_{name}")]

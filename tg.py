@@ -162,6 +162,9 @@ class Telegram(core.Adapter):
         formatting: dict[str, Any] = {"parse_mode": "HTML"} if isinstance(post, post_footer.LinkedPost) else {}
         short = _tg_len(post) <= CAPTION_LIMIT
 
+        if not (photo or video or media or resume.get("media")):
+            await self.bot.send_message(ch, post, **formatting)
+            return
         if resume.get("media"):
             stored_chat = media_chat_id(self.channel, resume)
             if stored_chat is None:

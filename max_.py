@@ -24,7 +24,7 @@ import max_queue
 import max_tls
 import post_footer
 import spaces
-from services import publication
+from services import publication, review_media
 from services.people import REVIEW_ALL_BUTTON
 
 log = logging.getLogger("max")
@@ -525,6 +525,7 @@ class Max(core.Adapter):
         except (AttributeError, IndexError, KeyError, TypeError):
             return None
         actions.discard("source")
+        actions.discard("media_open")
         if actions == {"del", "ok", "change"} or (
                 len(actions) == 3 and {"del", "redo"} <= actions and any(re.fullmatch(r"choose_[0-9]+", action) for action in actions)):
             return str(uid)
@@ -789,16 +790,21 @@ class Max(core.Adapter):
         core.db.commit()
 
     async def send_for_approval(self, approver, did, photo, post, silent=False, video=None, media=None, resume=False):
+        expected_attempt = None
+
         def require_access():
             current = core.get(did)
             if not current or not core.can_manage_draft(self, approver, current):
                 exc = PermissionError(f"получатель {approver} больше не имеет доступа к черновику {did}")
                 setattr(exc, "max_not_sent", True)
                 raise exc
+            if expected_attempt is not None and current["attempts"] != expected_attempt:
+                raise RuntimeError("Версия черновика изменилась до отправки карточки")
             return current
 
         d = require_access()
         n = d["attempts"]
+        expected_attempt = n
         settings = post_footer.for_draft(did)
         unpublished = not core._parse_marks(d.get("published_to")) and d.get("publish_progress") in (None, "", "{}")
         if unpublished:
@@ -838,6 +844,7 @@ class Max(core.Adapter):
                 model_button = heading_button(f"Модель: {option['model']}")
                 rows = [[{"type": "callback", "text": "✅ Выбрать этот вариант", "payload": f"d:choose_{index}:{did}:{n}"}],
                         [{"type": "callback", "text": "🔁 Заново", "payload": f"d:redo:{did}:{n}"}],
+                        [{"type": "callback", "text": "📎 Вложения", "payload": f"d:media_open:{did}:{n}"}],
                         [{"type": "callback", "text": "❌ Отклонить материал", "payload": f"d:del:{did}:{n}"}]]
                 resp = await self._send({"user_id": approver}, content, photo, workspace_button + model_button + rows + inbox,
                                         silent=silent, video=video, media=media, preflight=require_access)
@@ -1208,6 +1215,18 @@ class Max(core.Adapter):
         atts = body.get("attachments") or []
         videos = [a for a in atts if a.get("type") == "video"]
         images = [a for a in atts if a.get("type") == "image"]
+        media_atts = [a for a in atts if a.get("type") in ("image", "video")]
+        if media_atts:
+            waiting = m.get("_media_edit")
+            if not spaces.INSTALLED or ("_space" not in m and source_key is None):
+                waiting = waiting or core.WAITING_MEDIA.get((self.name, str(uid)))
+            if waiting:
+                if core.SHUTTING_DOWN:
+                    if source_key:
+                        raise RuntimeError("Бот перезапускается; вложения сохранены в очереди")
+                    return await self.notify(uid, "Бот перезапускается. Пришлите вложения через минуту.")
+                await core._guard(review_media.receive(self, uid, waiting, media_atts, source_key))
+                return
         if spaces.in_management_only() and (images or videos or not core.is_global_admin(self, uid)):
             rows = core.menu_for(self, uid) if core.is_global_admin(self, uid) else None
             return await self.send_menu(uid, self.WORKSPACE_REQUIRED, rows)
@@ -1233,7 +1252,6 @@ class Max(core.Adapter):
                 finally:
                     _NAV.reset(token)
             return None if quiet else await self.notify(uid, "Пришлите, пожалуйста, фото или видео с описанием в подписи 📷")
-        media_atts = [a for a in atts if a.get("type") in ("image", "video")]
         if len(media_atts) > core.MAX_ALBUM_ITEMS:
             return await self.notify(uid, f"В одном посте можно отправить до {core.MAX_ALBUM_ITEMS} фото и видео. Разделите материалы.")
         name = sender.get("name") or sender.get("first_name") or str(uid)
@@ -1263,13 +1281,13 @@ class Max(core.Adapter):
             if len(media_atts) > 1:
                 items, total = [], 0
                 for index, att in enumerate(media_atts):
-                    limit = core.MAX_VIDEO_BYTES if att["type"] == "video" else core.MAX_PHOTO_BYTES
+                    limit = core.MAX_VIDEO_INPUT_BYTES if att["type"] == "video" else core.MAX_PHOTO_BYTES
                     data = await max_queue.download(self, att, min(limit, core.MAX_ALBUM_BYTES - total), att["type"], source_key, index)
                     total += len(data)
                     items.append({"type": att["type"], "data": data})
                 await core.submit_album(self, str(uid), name, body.get("text") or "", items, **source_opts)
             elif videos:
-                data = await max_queue.download(self, videos[0], core.MAX_VIDEO_BYTES, "video", source_key, 0)
+                data = await max_queue.download(self, videos[0], core.MAX_VIDEO_INPUT_BYTES, "video", source_key, 0)
                 await core.submit(self, str(uid), name, body.get("text") or "", data, kind="video", filename="video.mp4", **source_opts)
             else:
                 data = await max_queue.download(self, images[0], core.MAX_PHOTO_BYTES, "image", source_key, 0)

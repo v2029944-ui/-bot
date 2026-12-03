@@ -41,14 +41,29 @@ def test_save_video_rejects_garbage_big_and_long(mp4, monkeypatch):
     before = set(core.VIDEOS.iterdir()) | set(core.PHOTOS.iterdir())
     with pytest.raises(core.BadImage, match="не видео"):
         core.save_video("это точно не видео".encode() * 100)
-    monkeypatch.setattr(core, "MAX_VIDEO_BYTES", 1000)
+    monkeypatch.setattr(core, "MAX_VIDEO_INPUT_BYTES", 1000)
     with pytest.raises(core.BadImage, match="Видео больше"):
         core.save_video(mp4)
-    monkeypatch.setattr(core, "MAX_VIDEO_BYTES", 10**9)
+    monkeypatch.setattr(core, "MAX_VIDEO_INPUT_BYTES", 10**9)
     monkeypatch.setattr(core, "MAX_VIDEO_SEC", 2)
     with pytest.raises(core.BadImage, match="длиннее 2 с"):
         core.save_video(mp4)
     assert set(core.VIDEOS.iterdir()) | set(core.PHOTOS.iterdir()) == before  # ничего не осталось на диске
+
+
+def test_video_input_can_be_larger_than_publication_limit(mp4, monkeypatch):
+    limit = 64 * 1024
+    monkeypatch.setattr(core, "MAX_VIDEO_BYTES", limit)
+    padding = 128 * 1024
+    # An MP4 free box makes the incoming file oversized without invalidating the stream.
+    original = mp4 + (padding + 8).to_bytes(4, "big") + b"free" + bytes(padding)
+    assert len(original) > limit
+    video, photo = core.save_video(original)
+    try:
+        assert os.path.getsize(video) <= limit
+    finally:
+        core._unlink(video)
+        core._unlink(photo)
 
 
 # ---------- путь видео: согласование → публикация ----------
@@ -393,7 +408,7 @@ def test_max_video_too_big_missing_url_and_no_caption(mx, monkeypatch):
         raise AssertionError("не должно дойти до обработки")
     monkeypatch.setattr(core, "submit", fake_submit)
     monkeypatch.setenv("EMPLOYEE_NOTIFY", "1")
-    FakeHttp.length = core.MAX_VIDEO_BYTES + 1
+    FakeHttp.length = core.MAX_VIDEO_INPUT_BYTES + 1
     run(mx.on_message(video_msg()))
     assert any("Видео" not in o[2] and "МБ" in o[2] or "больше" in o[2] for o in mx.out if o[0] == "notify")
     mx.out.clear()

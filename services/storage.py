@@ -29,7 +29,7 @@ def _claim(did: int, src: str, dst: str) -> bool:
     return cur.rowcount == 1
 
 
-def _set(did: int, **f):
+def _set(did: int, *, commit=True, **f):
     if "status" in f:
         f.setdefault("cleaned", 0)
         if f["status"] in ("deleted", "expired"):
@@ -37,7 +37,8 @@ def _set(did: int, **f):
         if f["status"] == "published":
             f.setdefault("published_at", time.time())
     core.db.execute(f"UPDATE drafts SET {', '.join(k + '=?' for k in f)} WHERE id=?", (*f.values(), did))
-    core.db.commit()
+    if commit:
+        core.db.commit()
 
 
 def _parse_marks(raw: str | None) -> dict[str, str]:

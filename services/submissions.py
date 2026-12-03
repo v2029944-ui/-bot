@@ -9,11 +9,7 @@ import core
 import ops
 import resources
 import spaces
-
-
-def _discard_media(result):
-    for path in result if isinstance(result, tuple) else (result,):
-        core._unlink(path)
+from services.media import discard_media, prepare_attachment
 
 
 async def _check_rate(adapter: core.Adapter, author_id: str, author_name: str, source_key=None):
@@ -118,9 +114,9 @@ async def _submit(adapter: core.Adapter, author_id: str, author_name: str, text:
     if (existing := await core.resume_submission(adapter, source_key)) is not None:
         return existing
     if kind == "video":  # path — картинка из кадров (для нейросети и превью), vpath — само видео
-        vpath, path = await resources.media(core.save_video, photo_bytes, filename, discard=_discard_media)
+        vpath, path = await resources.media(core.save_video, photo_bytes, filename, discard=discard_media)
     else:
-        vpath, path = "", await resources.media(core.save_photo, photo_bytes, discard=_discard_media)  # BadImage — файл не картинка
+        vpath, path = "", await resources.media(core.save_photo, photo_bytes, discard=discard_media)  # BadImage — файл не картинка
     files = [path, vpath] if vpath else [path]
     def rm():
         for filename in files:
@@ -171,18 +167,13 @@ async def _submit_album(adapter, author_id, author_name, text, items, source_key
     did = None
     try:
         for item in items:
-            if item["type"] == "video":
-                path, preview = await resources.media(core.save_video, item["data"], "video.mp4", discard=_discard_media)
-            elif item["type"] == "image":
-                path = preview = await resources.media(core.save_photo, item["data"], discard=_discard_media)
-            else:
-                raise core.BadImage("Альбом может содержать только фото и видео")
-            files.update((path, preview))
-            media.append({"type": item["type"], "path": path, "preview": preview})
+            attachment = await prepare_attachment(item)
+            files.update((attachment["path"], attachment["preview"]))
+            media.append(attachment)
         if sum(Path(i["path"]).stat().st_size for i in media) > core.MAX_ALBUM_BYTES:
             raise core.BadImage("После обработки общий размер альбома больше 100 МиБ")
         await core._check_rate(adapter, author_id, author_name, source_key)  # один альбом — один пост
-        preview = await resources.media(core.album_preview, media, discard=_discard_media)
+        preview = await resources.media(core.album_preview, media, discard=discard_media)
         files.add(preview)
         post = await core.generate_options(preview, text, media=media)
         cur = core.db.execute(
