@@ -94,7 +94,7 @@ async def receive(adapter, uid, waiting, attachments, source_key):
         discard_media(tuple(new_files))
         if not isinstance(exc, core.BadImage):
             raise
-        await adapter.notify(uid, str(exc))
+        await adapter.notify(uid, core.err(exc))
         return
     saved, message = await _save(adapter, uid, draft, items, new_files, waiting)
     if not saved and core.WAITING_MEDIA.get(key) == waiting and not _editable(

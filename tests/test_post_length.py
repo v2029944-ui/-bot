@@ -16,7 +16,7 @@ def test_change_menu_length_and_back_do_not_regenerate(mx, llm, png):
     run(core.on_action(mx, "5", "change", did, 1))
     assert ("max", "5") not in core.WAITING_EDIT
     buttons = [b for row in mx.sent("menu")[-1][3] for b in row]
-    assert [b[1] for b in buttons] == [f"d:{a}:{did}:1" for a in ("redo", "redoc", "edit", "length", "back")]
+    assert [b[1] for b in buttons] == [f"d:{a}:{did}:1" for a in ("redo", "redoc", "edit", "length", "media_open", "back")]
     run(core.on_action(mx, "5", "length", did, 1))
     buttons = [b for row in mx.sent("menu")[-1][3] for b in row]
     assert [b[1] for b in buttons] == [f"d:{a}:{did}:1" for a in ("len_short", "len_medium", "len_long", "change")]
