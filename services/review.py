@@ -11,7 +11,7 @@ from services import publication, review_media, video_analysis
 def approval_rows(did: int, attempt: int):
     return [[("❌ Отклонить", f"d:del:{did}:{attempt}"),
              ("✅ Опубликовать", f"d:ok:{did}:{attempt}")],
-            [("✏️ Изменить", f"d:change:{did}:{attempt}")]]
+            [("✏️ Изменить", f"d:change:{did}:{attempt}"), ("Закрыть", f"d:hide:{did}:{attempt}")]]
 
 
 def _next_revision(d: dict) -> int:

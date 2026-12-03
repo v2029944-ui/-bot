@@ -33,7 +33,7 @@ def test_every_admin_reply_keeps_menu_button(kind, png, llm, monkeypatch):
         if kind == "approval":
             did = await core.submit(adapter, "9", "Анна", "Почистили форсунки", png)
             await adapter.send_for_approval("1", did, core.get(did)["photo"], core.get(did)["post"])
-            assert [b["payload"].split(":")[1] for b in buttons(requests[-1])[:-1]] == ["del", "ok", "change"]
+            assert [b["payload"].split(":")[1] for b in buttons(requests[-1])[:-1]] == ["del", "ok", "change", "hide"]
         elif kind == "menu":
             await adapter.send_menu("1", "Правка", [[("Править самому", "d:edit:1:1")]])
             assert buttons(requests[-1])[0]["payload"] == "d:edit:1:1"

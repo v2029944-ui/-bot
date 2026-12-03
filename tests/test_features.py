@@ -99,7 +99,7 @@ def test_only_approver_can_edit(tg, llm, png):
     assert "нет прав" in run(core.on_action(tg, "99", "edit", did, 1))[1]
 
 
-def test_max_approval_has_three_main_buttons(tg, llm, png, monkeypatch):
+def test_max_approval_has_review_controls(tg, llm, png, monkeypatch):
     did = new_draft(tg, llm, png)
     sent = []
 
@@ -116,8 +116,8 @@ def test_max_approval_has_three_main_buttons(tg, llm, png, monkeypatch):
         await adapter.http.aclose()
 
     run(scenario())
-    assert [b["text"] for b in sent] == ["❌ Отклонить", "✅ Опубликовать", "✏️ Изменить"]
-    assert [b["payload"] for b in sent] == [f"d:{a}:{did}:1" for a in ("del", "ok", "change")]
+    assert [b["text"] for b in sent] == ["❌ Отклонить", "✅ Опубликовать", "✏️ Изменить", "Закрыть"]
+    assert [b["payload"] for b in sent] == [f"d:{a}:{did}:1" for a in ("del", "ok", "change", "hide")]
 
 
 # ---------- напоминания ----------

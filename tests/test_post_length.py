@@ -21,7 +21,9 @@ def test_change_menu_length_and_back_do_not_regenerate(mx, llm, png):
     buttons = [b for row in mx.sent("menu")[-1][3] for b in row]
     assert [b[1] for b in buttons] == [f"d:{a}:{did}:1" for a in ("len_short", "len_medium", "len_long", "change")]
     run(core.on_action(mx, "5", "back", did, 1))
-    assert len([b for row in mx.sent("menu")[-1][3] for b in row]) == 3
+    assert [b[1] for row in mx.sent("menu")[-1][3] for b in row] == [
+        f"d:{action}:{did}:1" for action in ("del", "ok", "change", "hide")
+    ]
     assert len(llm.calls) == 1 and core.get(did)["attempts"] == 1
 
 
