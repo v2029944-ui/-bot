@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import time
 
 import command_context
@@ -30,6 +31,19 @@ core.db.execute("CREATE INDEX IF NOT EXISTS max_handoff_notice_due ON max_handof
 core.db.commit()
 
 
+# These buttons should be used once per rendering, even if MAX emits distinct callback IDs.
+SCREEN_ACTION = re.compile(r"((?:w:[0-9]+:)?(?:d:show:[0-9]+:[0-9]+|m:(?:check_llm|updgo)))(?::([A-Za-z0-9_-]{8}))?")
+
+
+def screen_action(uid, payload, mid):
+    match = SCREEN_ACTION.fullmatch(payload) if isinstance(payload, str) else None
+    if not match or not (match[2] or mid):
+        return payload, None
+    source = ("screen", match[2]) if match[2] else ("message", mid)
+    identity = json.dumps((str(uid), match[1], *source), ensure_ascii=False)
+    return match[1], "screen:" + hashlib.sha256(identity.encode()).hexdigest()
+
+
 def enqueue(update):
     if update.get("update_type") == "message_callback":
         # Для нажатия нужен только ID исходного сообщения, а не копия поста/медиа.
@@ -42,7 +56,8 @@ def enqueue(update):
     uid = str((callback.get("user") or message.get("sender") or update.get("user") or {}).get("user_id", ""))
     mid = (message.get("body") or {}).get("mid")
     identity = f"message:{uid}:{mid}" if update.get("update_type") == "message_created" and mid else payload
-    key = callback.get("callback_id") or hashlib.sha256(identity.encode()).hexdigest()
+    _, screen_key = screen_action(uid, callback.get("payload"), mid)
+    key = screen_key or callback.get("callback_id") or hashlib.sha256(identity.encode()).hexdigest()
     core.db.execute("INSERT OR IGNORE INTO max_actions(event_key,uid,payload,created) VALUES(?,?,?,?)", (key, uid, payload, time.time()))
     core.db.commit()
 
