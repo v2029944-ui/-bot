@@ -5,7 +5,7 @@ import comparison
 import core
 import post_footer
 import spaces
-from services import publication, review_media
+from services import publication, review_media, video_analysis
 
 
 def approval_rows(did: int, attempt: int):
@@ -87,6 +87,8 @@ async def on_action(adapter: core.Adapter, user_id, action: str, did: int, attem
         spaces.clear_media_input(user_id)
     if action.startswith("media_"):
         return await review_media.on_action(adapter, user_id, action, d)
+    if action.startswith("video_"):
+        return await video_analysis.on_action(adapter, user_id, action, d)
     options = json.loads(d.get("candidates") or "[]")
     if action.startswith("choose_"):
         index = action.removeprefix("choose_")
@@ -184,6 +186,8 @@ async def on_action(adapter: core.Adapter, user_id, action: str, did: int, attem
             return False, ""
         else:
             rows = core.approval_rows(did, attempt)
+            if adapter.name == "max":
+                rows += video_analysis.card_rows(d)
             text = f"Пост №{did}:\n\n{d['post']}"
         await adapter.send_menu(str(user_id), text, rows)
         return False, ""
@@ -351,6 +355,8 @@ async def _regenerate_inner(adapter: core.Adapter, user_id, did: int, comment: s
             generate = core.generate_options if compare or candidates else core.generate_post
             previous = {o["model"]: o["post"] for o in candidates if o.get("post")}
             extra = {"previous": previous} if generate is core.generate_options else {}
+            if video_analysis.available() and (notes := video_analysis.notes(d)):
+                extra["video_notes"] = notes
             post = await generate(d["photo"], d["source_text"], prev=d["post"], comment=comment,
                                        video=bool(d.get("video")), media=core.draft_media(d), post_length=length, **extra)
         finally:

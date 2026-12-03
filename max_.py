@@ -24,7 +24,7 @@ import max_queue
 import max_tls
 import post_footer
 import spaces
-from services import publication, review_media
+from services import publication, review_media, video_analysis
 from services.people import REVIEW_ALL_BUTTON
 
 log = logging.getLogger("max")
@@ -526,6 +526,7 @@ class Max(core.Adapter):
         except (AttributeError, IndexError, KeyError, TypeError):
             return None
         actions.discard("source")
+        actions.discard("video_analysis")
         actions = {action for action in actions if not review_media.PANEL_ACTION.fullmatch(action)}
         if actions == {"del", "ok", "change"} or (
                 len(actions) == 3 and {"del", "redo"} <= actions and any(re.fullmatch(r"choose_[0-9]+", action) for action in actions)):
@@ -821,6 +822,7 @@ class Max(core.Adapter):
             return [[{"type": "callback", "text": label[:128], "payload": f"d:source:{did}:{n}"}]] if label else []
 
         workspace_button = heading_button(spaces.review_workspace_name())
+        analysis_rows = video_analysis.card_rows(d)
         options = json.loads(d.get("candidates") or "[]")
         if options:
             delivered = 0
@@ -844,7 +846,7 @@ class Max(core.Adapter):
                 content = post_footer.render(option_post, "max", preview)
                 model_button = heading_button(f"Модель: {option['model']}")
                 rows = [[{"type": "callback", "text": label, "payload": payload} for label, payload in row]
-                        for row in comparison.approval_rows(did, n, index)]
+                        for row in comparison.approval_rows(did, n, index) + analysis_rows]
                 resp = await self._send({"user_id": approver}, content, photo, workspace_button + model_button + rows + inbox,
                                         silent=silent, video=video, media=media, preflight=require_access)
                 sent_mid = _mid(resp)
@@ -858,7 +860,7 @@ class Max(core.Adapter):
             return
         post = post_footer.render(post, "max", preview)
         buttons = [[{"type": "callback", "text": label, "payload": payload}
-                    for label, payload in row] for row in core.approval_rows(did, n)]
+                    for label, payload in row] for row in core.approval_rows(did, n) + analysis_rows]
         saved_mid = await self._approval_delivery_mid(did, n, approver, -1) if resume else None
         if saved_mid:
             self._record_draft_delivery([saved_mid], approver, did, n)
