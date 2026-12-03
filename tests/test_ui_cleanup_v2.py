@@ -48,7 +48,7 @@ def test_delete_404_is_success_and_not_requeued():
     run(scenario())
 
 
-def test_new_draft_attempt_queues_only_older_version_for_same_recipient(monkeypatch, png, llm):
+def test_new_draft_attempt_deletes_only_older_version_for_same_recipient(monkeypatch, png, llm):
     async def scenario():
         api = Api()
         ad = make(api)
@@ -70,14 +70,12 @@ def test_new_draft_attempt_queues_only_older_version_for_same_recipient(monkeypa
         await ad.send_for_approval("1", did, core.get(did)["photo"], "Second version")
         second_mid = f"m{api.n}"
         assert second_mid != first_mid
-        queued = core.db.execute("SELECT op,mid,uid FROM max_ui_cleanup WHERE op='delete'").fetchall()
-        assert [tuple(r) for r in queued] == [("delete", first_mid, "1")]
+        assert [c[2]["message_id"] for c in api.of("DELETE")] == [first_mid]
 
         # A different recipient gets their own history; delivery to one user must not delete another user's post.
         ad.admins.append("2")
         await ad.send_for_approval("2", did, core.get(did)["photo"], "Second version")
-        assert not core.db.execute(
-            "SELECT 1 FROM max_ui_cleanup WHERE uid='2' AND mid=?", (first_mid,)).fetchone()
+        assert [c[2]["message_id"] for c in api.of("DELETE")] == [first_mid]
         await ad.http.aclose()
 
     run(scenario())

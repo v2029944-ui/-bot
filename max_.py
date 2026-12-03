@@ -447,13 +447,15 @@ class Max(core.Adapter):
 
     def _queue_terminal_review_cleanup(self):
         now = time.time()
-        # An older revision may already be queued for ordinary deletion. Once
-        # closed, give it the same bounded cleanup as the final revision.
+        # Old releases queued replaced cards as ordinary deletions. Give them
+        # the bounded retries and keyboard fallback used for closed cards.
         core.db.execute("""UPDATE OR IGNORE max_ui_cleanup AS q
                            SET op='delete_review',next_try=?,attempts=0
                            WHERE q.op='delete' AND EXISTS (
                                SELECT 1 FROM max_draft_ui u JOIN drafts d ON d.id=u.did
-                               WHERE u.mid=q.mid AND d.status IN ('published','deleted','expired'))
+                               LEFT JOIN max_draft_recipient r ON r.mid=u.mid
+                               WHERE u.mid=q.mid AND (d.status IN ('published','deleted','expired')
+                                   OR (d.attempts>u.attempt AND q.uid=r.uid)))
                            AND NOT EXISTS (
                                SELECT 1 FROM max_ui_cleanup s WHERE s.mid=q.mid AND s.op='strip_review')""", (now,))
         core.db.execute("""DELETE FROM max_ui_cleanup AS q WHERE q.op='delete' AND EXISTS (
@@ -482,11 +484,13 @@ class Max(core.Adapter):
         return True
 
     async def _delete_review_card(self, mid, uid):
-        row = core.db.execute("""SELECT u.did,u.attempt FROM max_draft_ui u JOIN drafts d ON d.id=u.did
-                                 WHERE u.mid=? AND d.status IN ('published','deleted','expired')""", (mid,)).fetchone()
+        row = core.db.execute("""SELECT u.did,u.attempt,d.status FROM max_draft_ui u JOIN drafts d ON d.id=u.did
+                                 WHERE u.mid=?""", (mid,)).fetchone()
         if not row:
             return True
         if uid is None:
+            if row["status"] not in ("published", "deleted", "expired"):
+                return True  # active cards are retired only for a known recipient
             # Legacy rows may represent other menus with draft callbacks. Verify
             # the original delivery keyboard in a private dialog before deleting.
             try:
@@ -533,12 +537,24 @@ class Max(core.Adapter):
             return str(uid)
         return None
 
-    async def _process_ui_cleanup(self, limit=20):
+    async def _process_ui_cleanup(self, limit=20, *, review_mids=()):
+        # Immediate delivery cleanup and the maintenance worker share the same queue.
+        lock = self._send_locks.setdefault("ui-cleanup", asyncio.Lock())
+        async with lock:
+            await self._drain_ui_cleanup(limit, review_mids)
+
+    async def _drain_ui_cleanup(self, limit, review_mids):
         now = time.time()
         loop = asyncio.get_running_loop()
         review_deadline = loop.time() + REVIEW_CLEANUP_BUDGET
-        rows = core.db.execute("""SELECT * FROM max_ui_cleanup WHERE next_try<=?
-                                  ORDER BY created LIMIT ?""", (now, limit)).fetchall()
+        where = "next_try<=?"
+        args: tuple = (now,)
+        if review_mids:
+            target = review_mids[:limit]
+            where += f" AND op='delete_review' AND mid IN ({','.join('?' for _ in target)})"
+            args += tuple(target)
+        rows = core.db.execute("SELECT * FROM max_ui_cleanup WHERE " + where + " ORDER BY created LIMIT ?",
+                               (*args, limit)).fetchall()
         for row in rows:
             op, mid, uid = row["op"], row["mid"], row["uid"] or None
             attempts = row["attempts"] + 1
@@ -558,8 +574,8 @@ class Max(core.Adapter):
                 if op == "delete_review" and (ok is None or (not ok and attempts >= REVIEW_CLEANUP_ATTEMPTS)):
                     ok = self._fallback_review_cleanup(mid)
                 elif op == "strip_review" and not ok and attempts >= REVIEW_CLEANUP_ATTEMPTS:
-                    log.warning("MAX не позволил убрать кнопки завершённой карточки %s", mid)
-                    ok = True  # terminal callbacks already reject further draft actions
+                    log.warning("MAX не позволил убрать кнопки устаревшей карточки %s", mid)
+                    ok = True
             elif op == "strip_participant":
                 ok = await self._strip_participant_menu(mid, uid)
                 if not ok and attempts >= REVIEW_CLEANUP_ATTEMPTS:
@@ -595,8 +611,10 @@ class Max(core.Adapter):
                 self._upload_cache.pop(path, None)
         stale = ("SELECT u.* FROM max_draft_ui u LEFT JOIN drafts d ON d.id=u.did "
                  "WHERE (d.id IS NULL OR (d.status='pending' AND d.attempts!=u.attempt "
-                 "AND NOT EXISTS (SELECT 1 FROM max_draft_recipient r WHERE r.mid=u.mid))) "
-                 "AND NOT EXISTS (SELECT 1 FROM max_ui_cleanup q WHERE q.mid=u.mid AND q.op IN ('delete','strip_draft')) ")
+                 "AND NOT EXISTS (SELECT 1 FROM max_draft_recipient r WHERE r.mid=u.mid) "
+                 "AND NOT EXISTS (SELECT 1 FROM max_approval_delivery a WHERE a.mid=u.mid))) "
+                 "AND NOT EXISTS (SELECT 1 FROM max_ui_cleanup q WHERE q.mid=u.mid "
+                 "AND q.op IN ('delete','strip_draft','delete_review','strip_review')) ")
         cursor = getattr(self, "_stale_cursor", "")
         rows = core.db.execute(stale + "AND u.mid>? ORDER BY u.mid LIMIT 20", (cursor,)).fetchall()
         if not rows and cursor:
@@ -773,25 +791,44 @@ class Max(core.Adapter):
                             (did, attempt, str(uid), slot, str(mid), time.time()))
             core.db.commit()
 
-    def _record_draft_delivery(self, mids, approver, did, attempt):
-        """Record recipient only after the complete approval delivery succeeded."""
+    async def _record_draft_delivery(self, slots, approver, did, attempt):
+        """Retire old cards only after this recipient has received the complete new set."""
         uid = str(approver)
-        mids = [str(mid) for mid in mids if mid]
-        for mid in mids:
-            core.db.execute("INSERT OR REPLACE INTO max_draft_recipient(mid,uid) VALUES(?,?)", (mid, uid))
-        if mids:
-            placeholders = ",".join("?" for _ in mids)
-            old_rows = core.db.execute(
-                f"""SELECT u.mid FROM max_draft_ui u
-                    JOIN max_draft_recipient r ON r.mid=u.mid
-                    WHERE u.did=? AND r.uid=? AND u.attempt<?
-                    AND u.mid NOT IN ({placeholders})""",
-                (did, uid, attempt, *mids)).fetchall()
-            for old in old_rows:
-                self._queue_ui_cleanup("delete", old["mid"], uid)
+        slots = {slot: str(mid) for slot, mid in slots.items() if mid}
+        if not slots:
+            return
+        mids = list(slots.values())
+        # Capture the prior journal before replacing slots. Some older cards only have this recipient record.
+        placeholders = ",".join("?" for _ in mids)
+        old = [row["mid"] for row in core.db.execute(
+            f"""SELECT u.mid FROM max_draft_ui u
+                WHERE u.did=? AND u.attempt<=? AND u.mid NOT IN ({placeholders})
+                AND (EXISTS (SELECT 1 FROM max_draft_recipient r WHERE r.mid=u.mid AND r.uid=?)
+                  OR EXISTS (SELECT 1 FROM max_approval_delivery a WHERE a.mid=u.mid AND a.uid=?))
+                AND NOT EXISTS (SELECT 1 FROM max_ui_cleanup q WHERE q.mid=u.mid AND q.op='strip_review')""",
+            (did, attempt, *mids, uid, uid))]
+        core.db.executemany("INSERT OR REPLACE INTO max_draft_recipient(mid,uid) VALUES(?,?)",
+                            [(mid, uid) for mid in mids])
+        now = time.time()
+        core.db.executemany("INSERT OR REPLACE INTO max_approval_delivery(did,attempt,uid,slot,mid,created) VALUES(?,?,?,?,?,?)",
+                            [(did, attempt, uid, slot, mid, now) for slot, mid in slots.items()])
+        core.db.executemany("""INSERT OR IGNORE INTO max_ui_cleanup(op,mid,uid,next_try,created)
+                                VALUES('delete_review',?,?,?,?)""", [(mid, uid, now, now) for mid in old])
+        core.db.executemany("DELETE FROM max_ui_cleanup WHERE mid=? AND op IN ('delete','strip_draft')",
+                            [(mid,) for mid in old])
         core.db.commit()
+        if old:
+            try:
+                await self._process_ui_cleanup(review_mids=old)
+            except Exception:
+                log.warning("не удалось сразу удалить предыдущие карточки черновика %s", did, exc_info=True)
 
     async def send_for_approval(self, approver, did, photo, post, silent=False, video=None, media=None, resume=False):
+        lock = self._send_locks.setdefault(f"approval:{did}:{approver}", asyncio.Lock())
+        async with lock:
+            await self._send_approval(approver, did, photo, post, silent, video, media, resume)
+
+    async def _send_approval(self, approver, did, photo, post, silent, video, media, resume):
         expected_attempt = None
 
         def require_access():
@@ -825,52 +862,51 @@ class Max(core.Adapter):
         analysis_rows = video_analysis.card_rows(d)
         options = json.loads(d.get("candidates") or "[]")
         if options:
-            delivered = 0
-            delivered_mids = []
-            for index, option in enumerate(options):
-                if not option.get("post"):
-                    saved_mid = await self._approval_delivery_mid(did, n, approver, index) if resume else None
-                    if not saved_mid:
-                        require_access()
-                        resp = await self.notify(
-                            approver, f"Модель {option['model']}: не удалось подготовить вариант. {option.get('error', '')}")
-                        if resume:
+            delivered_mids = {}
+            try:
+                for index, option in enumerate(options):
+                    if not option.get("post"):
+                        if not await self._approval_delivery_mid(did, n, approver, index):
+                            require_access()
+                            resp = await self.notify(
+                                approver, f"Модель {option['model']}: не удалось подготовить вариант. {option.get('error', '')}")
                             self._save_approval_delivery(did, n, approver, index, _mid(resp))
-                    continue
-                saved_mid = await self._approval_delivery_mid(did, n, approver, index) if resume else None
-                if saved_mid:
-                    delivered_mids.append(saved_mid)
-                    delivered += 1
-                    continue
-                option_post = comparison.strip_review_labels(option["post"], d) if unpublished else option["post"]
-                content = post_footer.render(option_post, "max", preview)
-                model_button = heading_button(f"Модель: {option['model']}")
-                rows = [[{"type": "callback", "text": label, "payload": payload} for label, payload in row]
-                        for row in comparison.approval_rows(did, n, index) + analysis_rows]
-                resp = await self._send({"user_id": approver}, content, photo, workspace_button + model_button + rows + inbox,
-                                        silent=silent, video=video, media=media, preflight=require_access)
-                sent_mid = _mid(resp)
-                if resume:
-                    self._save_approval_delivery(did, n, approver, index, sent_mid)
-                delivered_mids.append(sent_mid)
-                delivered += 1
-            if not delivered:
+                        continue
+                    saved_mid = await self._approval_delivery_mid(did, n, approver, index) if resume else None
+                    if saved_mid:
+                        delivered_mids[index] = saved_mid
+                        continue
+                    option_post = comparison.strip_review_labels(option["post"], d) if unpublished else option["post"]
+                    content = post_footer.render(option_post, "max", preview)
+                    model_button = heading_button(f"Модель: {option['model']}")
+                    rows = [[{"type": "callback", "text": label, "payload": payload} for label, payload in row]
+                            for row in comparison.approval_rows(did, n, index) + analysis_rows]
+                    resp = await self._send({"user_id": approver}, content, photo, workspace_button + model_button + rows + inbox,
+                                            silent=silent, video=video, media=media, preflight=require_access)
+                    sent_mid = _mid(resp)
+                    if resume:
+                        self._save_approval_delivery(did, n, approver, index, sent_mid)
+                    delivered_mids[index] = sent_mid
+            except Exception:
+                if not resume:
+                    for sent_mid in delivered_mids.values():
+                        self._queue_ui_cleanup("delete_review", sent_mid, approver)
+                raise
+            if not delivered_mids:
                 raise RuntimeError("Нет доступных вариантов для согласования")
-            self._record_draft_delivery(delivered_mids, approver, did, n)
+            await self._record_draft_delivery(delivered_mids, approver, did, n)
             return
         post = post_footer.render(post, "max", preview)
         buttons = [[{"type": "callback", "text": label, "payload": payload}
                     for label, payload in row] for row in core.approval_rows(did, n) + analysis_rows]
         saved_mid = await self._approval_delivery_mid(did, n, approver, -1) if resume else None
         if saved_mid:
-            self._record_draft_delivery([saved_mid], approver, did, n)
+            await self._record_draft_delivery({-1: saved_mid}, approver, did, n)
             return
         resp = await self._send({"user_id": approver}, post, photo, workspace_button + buttons + inbox,
                                 silent=silent, video=video, media=media, preflight=require_access)
         sent_mid = _mid(resp)
-        if resume:
-            self._save_approval_delivery(did, n, approver, -1, sent_mid)
-        self._record_draft_delivery([sent_mid], approver, did, n)
+        await self._record_draft_delivery({-1: sent_mid}, approver, did, n)
 
     async def publish(self, photo, post, video=None, media=None):
         if str(self.channel).startswith("user:"):

@@ -2,11 +2,13 @@ import asyncio
 import json
 
 import httpx
+import pytest
 from conftest import run
 from test_admin_menu_button import Api, make
 
 import core
 import max_
+from services import review_media
 
 
 class ReviewApi(Api):
@@ -48,6 +50,124 @@ def track(mid, did, attempt=1, uid=None):
     core.db.commit()
 
 
+@pytest.mark.parametrize("action", ["media_right_1", "media_remove_1", "media_replace_1", "media_add",
+                                    "regen", "len_short", "manual", "show"])
+def test_replacement_retires_the_previous_card_before_returning(action, png, llm, monkeypatch):
+    async def scenario():
+        api = ReviewApi()
+        adapter = make(api)
+        core.ADAPTERS["max"] = adapter
+
+        async def upload(path):
+            return "photo-token"
+
+        async def download(*args):
+            return png
+
+        monkeypatch.setattr(adapter, "_upload_image", upload)
+        monkeypatch.setattr(review_media.max_queue, "download", download)
+        try:
+            did = await core.submit(adapter, "9", "Мастер", "Описание работы", png)
+            first = f"m{api.n}"
+            if action == "manual":
+                await core._apply_edit(adapter, "1", did, 1, "Проверили форсунку.")
+            else:
+                await core.on_action(adapter, "1", action, did, 1)
+                if action in ("media_replace_1", "media_add"):
+                    waiting = core.WAITING_MEDIA[("max", "1")]
+                    await review_media.receive(adapter, "1", waiting, [{"type": "image"}], "new-source")
+            assert first not in api.messages and api.mids("DELETE") == [first]
+            latest = core.get(did)
+            active = [row[0] for row in core.db.execute(
+                "SELECT mid FROM max_approval_delivery WHERE did=? AND uid='1' AND attempt=?", (did, latest["attempts"]))]
+            assert len(active) == 1 and active[0] in api.messages
+
+            # A deferred retry reuses the replacement, including the one from a manual reopening.
+            posts = len(api.of("POST"))
+            await adapter.send_for_approval("1", did, latest["photo"], latest["post"], resume=True, **core.media_kw(latest))
+            assert len(api.of("POST")) == posts and api.mids("DELETE") == [first]
+        finally:
+            await adapter.http.aclose()
+
+    run(scenario())
+
+
+def test_reopening_comparison_preserves_both_new_choices_and_retires_the_old_set():
+    async def scenario():
+        api = ReviewApi()
+        adapter = make(api)
+        core.ADAPTERS["max"] = adapter
+        options = [{"model": "A", "post": "Вариант А"}, {"model": "B", "post": "Вариант Б"}]
+        try:
+            add_draft(101, candidates=options)
+            await adapter.send_for_approval("1", 101, None, "Черновик", resume=True)
+            await core.on_action(adapter, "1", "show", 101, 1)
+            assert set(api.mids("DELETE")) == {"m1", "m2"}
+            assert set(api.messages) == {"m3", "m4"}
+            await core.on_action(adapter, "1", "choose_1", 101, 1)
+            assert set(api.mids("DELETE")) == {"m1", "m2", "m3", "m4"}
+            assert set(api.messages) == {"m5"} and api.messages["m5"]["text"] == "Вариант Б"
+        finally:
+            await adapter.http.aclose()
+
+    run(scenario())
+
+
+def test_failed_comparison_reopening_cleans_only_the_partial_copy(monkeypatch):
+    async def scenario():
+        api = ReviewApi()
+        adapter = make(api)
+        core.ADAPTERS["max"] = adapter
+        options = [{"model": "A", "post": "Вариант А"}, {"model": "B", "post": "Вариант Б"}]
+        try:
+            add_draft(101, candidates=options)
+            await adapter.send_for_approval("1", 101, None, "Черновик", resume=True)
+            original = adapter._send
+
+            async def send(*args, **kwargs):
+                if args[1] == "Вариант Б":
+                    raise RuntimeError("доставка прервана")
+                return await original(*args, **kwargs)
+
+            monkeypatch.setattr(adapter, "_send", send)
+            with pytest.raises(RuntimeError, match="доставка прервана"):
+                await core.on_action(adapter, "1", "show", 101, 1)
+            await adapter.cleanup_stale_buttons()
+            assert api.mids("DELETE") == ["m3"]
+            assert set(api.messages) == {"m1", "m2"}
+            assert {row[0] for row in core.db.execute("SELECT mid FROM max_approval_delivery")} == {"m1", "m2"}
+        finally:
+            await adapter.http.aclose()
+
+    run(scenario())
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_refused_delete_of_replaced_card_uses_keyboard_fallback(legacy):
+    async def scenario():
+        api = ReviewApi()
+        adapter = make(api)
+        core.ADAPTERS["max"] = adapter
+        try:
+            add_draft(101)
+            await adapter.send_for_approval("1", 101, None, "Прежняя версия", resume=True)
+            core._set(101, attempts=2)
+            api.delete_statuses["m1"] = 403
+            if legacy:
+                adapter._queue_ui_cleanup("delete", "m1", "1")
+                await adapter.cleanup_stale_buttons()
+            else:
+                await adapter.send_for_approval("1", 101, None, "Новая версия", resume=True)
+            assert api.mids("DELETE") == ["m1"]
+            await adapter.cleanup_stale_buttons()
+            assert "m1" in api.messages and "d:" not in json.dumps(api.messages["m1"]["attachments"])
+            assert not core.db.execute("SELECT 1 FROM max_ui_cleanup WHERE mid='m1'").fetchone()
+        finally:
+            await adapter.http.aclose()
+
+    run(scenario())
+
+
 def test_completed_approvals_are_removed_for_all_recipients_and_pending_cards_are_kept():
     async def scenario():
         api = ReviewApi()
@@ -77,7 +197,7 @@ def test_completed_approvals_are_removed_for_all_recipients_and_pending_cards_ar
             assert set(api.mids("DELETE")) == {"m1", "m2", "m3", "m4"}
             assert set(api.messages) == {"m5", "m6", "m7", "m8", "author-original"}
             assert [row[0] for row in core.db.execute("SELECT mid FROM max_draft_ui")] == ["m6"]
-            assert [tuple(row) for row in core.db.execute("SELECT slot,mid FROM max_approval_delivery")] == [(2, "m5")]
+            assert {tuple(row) for row in core.db.execute("SELECT slot,mid FROM max_approval_delivery")} == {(2, "m5"), (-1, "m6")}
         finally:
             await adapter.http.aclose()
 
