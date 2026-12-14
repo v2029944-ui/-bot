@@ -25,12 +25,13 @@ CLIENT = httpx.AsyncClient
 
 
 @pytest.fixture
-def dual(monkeypatch):
+def dual(monkeypatch, request):
     monkeypatch.setattr(core, "PROVIDER", "openai")
     monkeypatch.setenv("LLM_BASE_URL", TUNNEL)
     monkeypatch.setenv("LLM_API_KEY", "test-tunnel-only")
     monkeypatch.setenv("OPENAI_API_KEY", "test-direct-only")
     calls = []
+    file_id = getattr(request, "param", "file-test")
     original = httpx.AsyncClient
 
     def handle(request):
@@ -41,15 +42,16 @@ def dual(monkeypatch):
         assert request.url.host == "api.openai.com" and request.url.scheme == "https"
         assert request.headers["authorization"] == "Bearer test-direct-only"
         if request.method == "POST" and request.url.path == "/v1/files":
-            return httpx.Response(200, json={"id": "file-test"})
-        if request.method == "DELETE" and request.url.path == "/v1/files/file-test":
+            return httpx.Response(200, json={"id": file_id})
+        if request.method == "DELETE" and request.url.path == f"/v1/files/{file_id}":
             return httpx.Response(200, json={"deleted": True})
         assert request.url.path == "/v1/responses"
         body = json.loads(request.content)
         output = [{"type": "reasoning"}]
         if "tools" in body:
             output += [{"type": "video_read_call", "status": "completed", "call_id": "v1"},
-                       {"type": "video_read_call_output", "call_id": "v1", "output": {"frames": [{"timestamp_seconds": 0}]}}]
+                       {"type": "video_read_call_output", "call_id": "v1", "status": "completed",
+                        "execution": "server", "output": {"frames": [{"timestamp_seconds": 0}]}}]
         output.append({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Проверили насос."}]})
         return httpx.Response(200, json={"status": "completed", "output": output})
 
@@ -72,8 +74,9 @@ def choose(mx, model, effort, uid="5"):
     return action, rows
 
 
-@pytest.mark.parametrize(("model", "effort"), [(LUNA, "none"), (LUNA, "low"), (SOL, "medium"), (ASTRA, "high"),
-                                                (ASTRA, "xhigh"), (ASTRA, "max")])
+@pytest.mark.parametrize(("model", "effort"), [(LUNA, "none")] + [
+    (model, effort) for model in (LUNA, SOL, ASTRA) for effort in ("low", "medium", "high", "xhigh", "max")
+])
 def test_explicit_post_model_and_effort_then_restore_tunnel(mx, dual, png, model, effort):
     saved = json.dumps({"enabled": True, "models": ["gemini-3.5-flash-lite"]})
     ops.set_setting("model_comparison", saved)
@@ -88,7 +91,8 @@ def test_explicit_post_model_and_effort_then_restore_tunnel(mx, dual, png, model
     assert body["store"] is False and "tools" not in body
     assert "Проверили насос" in str(body["input"]) and body["instructions"].startswith(core.build_system())
     assert "Не выдумывай детали" in body["instructions"]
-    assert any(part.get("image_url", "").startswith("data:image/jpeg;base64,") for part in body["input"][0]["content"])
+    image = next(part for part in body["input"][0]["content"] if part["type"] == "input_image")
+    assert image["detail"] == "auto" and image["image_url"].startswith("data:image/jpeg;base64,")
     assert run(core.on_action(mx, "5", "len_short", did, 1))[0]
     assert json.loads(dual[-1].content)["model"] == model
     run(core.on_menu(mx, "5", button(rows, "m:openai_off:")))
@@ -138,6 +142,25 @@ def test_video_uploaded_for_astra_once_and_deleted_before_rewrite(mx, mp4, dual)
     assert rewrite["model"] == LUNA and "Видео №1: Проверили насос." in str(rewrite)
     assert "устаревший" in run(core.on_action(mx, "5", action, did, 1))[1] and len(dual) == 5
     assert ASTRA in core.get(did)["video_analysis"]
+
+
+@pytest.mark.parametrize("dual", ["file_AbC123", "file" + "a" * 60], indirect=True)
+def test_openai_video_uses_hosted_file_ids_up_to_64_bytes(dual, tmp_path, mp4):
+    path = tmp_path / "video.mp4"
+    path.write_bytes(mp4)
+    assert run(openai_direct.summarize_video(path, "Опиши видео")) == "Проверили насос."
+    reference = json.loads(dual[1].content)["input"][0]["content"][0]
+    assert reference["type"] == "input_video_reference" and reference["execution"] == "server"
+    assert dual[-1].method == "DELETE" and dual[-1].url.path == "/v1/files/" + reference["file_id"]
+
+
+@pytest.mark.parametrize("dual", ["file-" + "a" * 60, "unexpected"], indirect=True)
+def test_invalid_openai_file_id_stops_before_paid_request(dual, tmp_path, mp4):
+    path = tmp_path / "video.mp4"
+    path.write_bytes(mp4)
+    with pytest.raises(RuntimeError, match="идентификатор видео"):
+        run(openai_direct.summarize_video(path, "Опиши видео"))
+    assert len(dual) == 1 and dual[0].url.path == "/v1/files"
 
 
 def test_video_can_still_use_gemini_with_separate_key(mx, dual, mp4, llm):
@@ -232,6 +255,18 @@ def test_no_summary_without_video_read_or_from_only_commentary():
         openai_direct._answer({"status": "completed", "output": [answer]}, video=True)
     with pytest.raises(core.IncompleteGeneration):
         openai_direct._answer({"status": "completed", "output": [dict(answer, phase="commentary")]}, video=False)
+
+
+@pytest.mark.parametrize("status", ["in_progress", "incomplete"])
+def test_unfinished_video_read_cannot_confirm_summary(status):
+    items = [
+        {"type": "video_read_call", "status": "completed", "call_id": "v1"},
+        {"type": "video_read_call_output", "execution": "server", "status": status,
+         "call_id": "v1", "output": {"frames": [{"timestamp_seconds": 0}]}},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Текст"}]},
+    ]
+    with pytest.raises(core.IncompleteGeneration, match="чтение ролика"):
+        openai_direct._answer({"status": "completed", "output": items}, video=True)
 
 
 def test_direct_settings_in_max_edit_one_menu_without_payment(monkeypatch, llm):

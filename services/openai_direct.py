@@ -77,6 +77,7 @@ def _answer(data: dict, *, video: bool) -> str:
         reads = {item["call_id"] for item in items if item.get("type") == "video_read_call"
                  and item.get("status") == "completed" and item.get("call_id")}
         if not any(item.get("type") == "video_read_call_output" and item.get("call_id") in reads
+                   and item.get("execution") == "server" and item.get("status") == "completed"
                    and isinstance(result := item.get("output"), dict) and (result.get("frames") or result.get("audio"))
                    for item in items):
             raise core.IncompleteGeneration("OpenAI не подтвердил чтение ролика. Сводка не сохранена.")
@@ -103,7 +104,7 @@ async def post(profile: str, system: str, text: str, b64: str | None) -> str:
     model, effort = PROFILES[profile]
     content = [{"type": "input_text", "text": text}]
     if b64:
-        content.insert(0, {"type": "input_image", "image_url": f"data:image/jpeg;base64,{b64}"})
+        content.insert(0, {"type": "input_image", "detail": "auto", "image_url": f"data:image/jpeg;base64,{b64}"})
     payload = _payload(model, effort, content)
     payload["instructions"] = system
     async with _client() as client:
@@ -120,8 +121,9 @@ async def summarize_video(path: Path, prompt: str) -> str:
         with path.open("rb") as stream:
             upload = await _request(client, "files", data=fields, files={"file": ("video.mp4", stream, "video/mp4")})
         file_id = upload.get("id")
-        if not isinstance(file_id, str) or not re.fullmatch(r"file-[A-Za-z0-9_-]+", file_id):
-            raise RuntimeError("OpenAI не вернул идентификатор видео.")
+        # ResponseHostedVideoReference допускает до 64 байт, дефис после file необязателен.
+        if not isinstance(file_id, str) or not re.fullmatch(r"file[A-Za-z0-9_-]{0,60}", file_id):
+            raise RuntimeError("OpenAI не вернул корректный идентификатор видео.")
         try:
             payload = _payload(ASTRA, "medium", [
                 {"type": "input_video_reference", "execution": "server", "file_id": file_id},
