@@ -13,18 +13,19 @@ import core
 import ops
 import resources
 import spaces
+from services import openai_direct
 from services.generation import chat_completion
 from services.media import draft_attachments
 
-MODELS = ("gemini-2.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite")
-LABELS = ("Gemini 2.5 Flash-Lite", "Gemini 3.1 Flash-Lite", "Gemini 3.5 Flash-Lite")
+MODELS = ("gemini-2.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", openai_direct.ASTRA)
+LABELS = ("Gemini 2.5 Flash-Lite", "Gemini 3.1 Flash-Lite", "Gemini 3.5 Flash-Lite", "OpenAI · GPT-6.3 Astra")
 SETTING = "video_analysis_model"
-RUN = re.compile(r"video_run_([0-9]{1,2})_([0-9]{1,12})_([\w-]{1,16})", re.ASCII)
+RUN = re.compile(r"video_run_([0-9]{1,2})_(o?[0-9]{1,12})_([\w-]{1,16})", re.ASCII)
 VIEW = re.compile(r"video_notes_([0-9]{1,2})")
 ANALYSIS_BYTES = 12 * 1024 * 1024  # leave room for Base64 in a 20 MB inline request
 SUMMARY_CHARS = 900
-UNAVAILABLE = "Для разбора видео нужен AITunnel и включённая обработка изображений (LLM_VISION=1)."
-UNKNOWN = "Ответ на прошлый разбор потерян. Проверьте расходы в AITunnel перед платным повтором."
+UNAVAILABLE = "Для разбора видео нужны OpenAI или AITunnel и включённая обработка изображений (LLM_VISION=1)."
+UNKNOWN = "Ответ на прошлый разбор потерян. Проверьте расходы у провайдера перед платным повтором."
 PROMPT = (
     "Кратко опиши работу в ролике для редактора поста мастерской. Дай до 900 знаков по-русски. "
     "Раздели, что явно говорит мастер, что видно и какие детали неясны. "
@@ -34,12 +35,22 @@ PROMPT = (
 
 
 def available():
-    return comparison.budget_provider() and core.env("LLM_VISION", "1") != "0"
+    return (openai_direct.configured() or comparison.budget_provider()) and core.env("LLM_VISION", "1") != "0"
+
+
+def _setting_key():
+    # Отдельный выбор для установки с новым ключом. Удаление ключа возвращает прежнюю Gemini.
+    return "openai_video_model" if openai_direct.configured() else SETTING
+
+
+def _revision(revision):
+    # Прежняя кнопка Gemini никогда не подтверждает платную отправку ролика в OpenAI.
+    return f"o{revision}" if openai_direct.configured() else str(revision)
 
 
 def _selection() -> tuple[int, int]:
     with spaces.enter(None):
-        index, revision = json.loads(ops.get_setting(SETTING, "[0,0]"))
+        index, revision = json.loads(ops.get_setting(_setting_key(), "[3,0]" if openai_direct.configured() else "[0,0]"))
     return index, revision
 
 
@@ -47,25 +58,26 @@ def model_menu(parts):
     back = [[("← Обслуживание", "m:service")]]
     if not available():
         return UNAVAILABLE, back
+    indices = ([3] if openai_direct.configured() else []) + ([0, 1, 2] if comparison.budget_provider() else [])
     message = ""
     if parts[1] == "video_model_set":
-        if len(parts) != 4 or parts[3] not in ("0", "1", "2"):
+        if len(parts) != 4 or parts[3] not in {str(i) for i in indices}:
             return "Неизвестная модель.", back
 
         def save():
             current, revision = _selection()
-            if parts[2] != str(revision):
+            if parts[2] != _revision(revision):
                 return "Выбор уже изменился. Используйте актуальные кнопки."
             index = int(parts[3])
             if index != current:
                 core.db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)",
-                                (SETTING, json.dumps([index, revision + 1])))
+                                (_setting_key(), json.dumps([index, revision + 1])))
             return f"Выбрана {LABELS[index]}."
 
         message = command_context.mutate("video_analysis_model", save) + "\n\n"
     current, revision = _selection()
-    rows = [[(f"{'✅ ' if index == current else ''}{label}", f"m:video_model_set:{revision}:{index}")]
-            for index, label in enumerate(LABELS)]
+    rows = [[(f"{'✅ ' if index == current else ''}{LABELS[index]}", f"m:video_model_set:{_revision(revision)}:{index}")]
+            for index in indices]
     return message + "Модель разбора видео для всех пространств. Один разбор использует выбранную модель.", rows + back
 
 
@@ -127,7 +139,7 @@ async def on_action(adapter, uid, action, draft):
         await adapter.send_menu(str(uid), f"Сводка видео №{number} · {entry['model']}\n\n{entry['summary']}", rows)
         return False, ""
     match = RUN.fullmatch(action)
-    if not match or match[2] != str(revision) or not (path := videos.get(int(match[1]))):
+    if not match or match[2] != _revision(revision) or not (path := videos.get(int(match[1]))):
         return False, "Кнопка устарела. Откройте разбор видео заново."
     entry = analyses.get(path, {})
     if match[3] != entry.get("token", "new"):
@@ -137,8 +149,12 @@ async def on_action(adapter, uid, action, draft):
 
 async def _menu(adapter, uid, draft, videos, analyses, index, revision):
     did, attempt = draft["id"], draft["attempts"]
+    provider = "OpenAI" if MODELS[index] == openai_direct.ASTRA else "AITunnel"
     lines = [f"Разбор видео · {LABELS[index]}",
-             "Бот отправит выбранный ролик со звуком в AITunnel, сохранит сводку и перепишет пост."]
+             f"Бот отправит выбранный ролик со звуком в {provider} и сохранит сводку."]
+    post_model = comparison.draft_model(draft.get("selected_model")) or comparison.default_model()
+    writer = "OpenAI" if post_model in openai_direct.PROFILES else ("AITunnel" if comparison.budget_provider() else "провайдер постов")
+    lines.append(f"Затем {writer} получит сводку и перепишет пост. Генерация текста оплачивается отдельно.")
     if any(analyses.get(path, {}).get("state") in ("sending", "unknown") for path in videos.values()):
         lines.append(UNKNOWN)
     rows = []
@@ -150,7 +166,7 @@ async def _menu(adapter, uid, draft, videos, analyses, index, revision):
         if entry.get("model") != MODELS[index] or entry.get("state") != "ready":
             label = "Разобрать другим" if entry.get("state") == "ready" else "Разобрать"
             row.append((f"{label} №{number} (платно)",
-                        f"d:video_run_{number}_{revision}_{entry.get('token', 'new')}:{did}:{attempt}"))
+                        f"d:video_run_{number}_{_revision(revision)}_{entry.get('token', 'new')}:{did}:{attempt}"))
         rows.append(row)
     rows.append([("← К посту", f"d:video_close:{did}:{attempt}")])
     await adapter.send_menu(str(uid), "\n\n".join(lines), rows)
@@ -186,6 +202,11 @@ async def _run(adapter, uid, draft, path, index, analyses):
 
 async def _summarize(path, model):
     async with resources.slot("video_analysis", 1):
+        if model == openai_direct.ASTRA:
+            async with resources.slot("llm", 3):
+                return (await openai_direct.summarize_video(Path(path), PROMPT))[:SUMMARY_CHARS]
+        if not comparison.budget_provider():
+            raise core.PermanentGeneration("Для этой модели разбора нужен AITunnel.")
         encoded = await resources.media(_inline_video, Path(path))
         content = [{"type": "text", "text": PROMPT},
                    {"type": "video_url", "video_url": {"url": f"data:video/mp4;base64,{encoded}"}}]

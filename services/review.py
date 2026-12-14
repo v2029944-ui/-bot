@@ -348,7 +348,7 @@ async def _regenerate_inner(adapter: core.Adapter, user_id, did: int, comment: s
     core.WAITING_RULE.discard(key)
     try:
         length = (d.get("post_length") or "") if post_length is None else post_length
-        selected_model = comparison.request_model(d["selected_model"]) if d.get("selected_model") else ""
+        selected_model = comparison.draft_model(d.get("selected_model"))
         model_token = comparison.MODEL.set(selected_model or None)
         try:
             candidates = json.loads(d.get("candidates") or "[]")

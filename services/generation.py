@@ -15,6 +15,7 @@ import editor_rules
 import post_footer
 import resources
 import spaces
+from services import openai_direct
 
 
 def llm_config_problem() -> str | None:
@@ -31,7 +32,7 @@ def llm_config_problem() -> str | None:
     if "aitunnel" in core.env("LLM_API_KEY", "").lower() and "aitunnel" not in base.lower():
         return (f"Ключ от AITunnel (sk-aitunnel-...), а LLM_BASE_URL указывает на {base}. "
                 "Поставьте LLM_BASE_URL=https://api.aitunnel.ru/v1 или смените ключ.")
-    return None
+    return openai_direct.config_problem()
 
 
 async def generate_post(photo: str, description: str, prev: str | None = None,
@@ -156,11 +157,14 @@ async def _claude(system: str, text: str, b64: str | None) -> str:
 
 
 async def _openai(system: str, text: str, b64: str | None) -> str:
-    """OpenAI, OpenRouter, Gemini, Qwen, AITunnel и другие сервисы с форматом /chat/completions."""
+    """Прямой OpenAI через Responses или прежний провайдер с форматом /chat/completions."""
+    model = comparison.request_model(comparison.MODEL.get())
+    if model in openai_direct.PROFILES:
+        return await openai_direct.post(model, system, text, b64)
     content: list[dict[str, Any]] = [{"type": "text", "text": text}]
     if b64:
         content.insert(0, {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
-    payload = {"model": comparison.request_model(comparison.MODEL.get()), "messages": [{"role": "system", "content": system},
+    payload = {"model": model, "messages": [{"role": "system", "content": system},
                                             {"role": "user", "content": content}]}
     max_tokens = 1000
     if payload["model"] == "gpt-6-luna":
@@ -228,6 +232,9 @@ async def generate_options(*args, previous=None, **kwargs):
                 raise ValueError("Слишком длинный вариант для сравнения")
             return {"model": model, "post": post}
         except Exception as e:
+            if model in openai_direct.PROFILES:
+                # У OpenAI один вариант. Сохраняем класс ошибки для очереди и запрета автоповтора.
+                raise
             return {"model": model, "error": core.err(e)[:120],
                     "incomplete": isinstance(e, core.IncompleteGeneration),
                     "ambiguous": isinstance(e, core.AmbiguousGeneration)}
