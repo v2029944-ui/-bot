@@ -1,4 +1,4 @@
-"""Общий выбор моделей AITunnel: одна модель или сравнение нескольких."""
+"""Общий выбор моделей для постов. Настройки AITunnel и прямого OpenAI хранятся отдельно."""
 import contextvars
 import hashlib
 import json
@@ -10,11 +10,12 @@ import httpx
 import dialog_state
 import resources
 import spaces
+from services import openai_direct
 
 MODEL: contextvars.ContextVar[str | None] = contextvars.ContextVar("generation_model", default=None)
 MAX_MODELS = 4
 PAGE_SIZE = 8
-POLICY_VERSION = 4
+POLICY_VERSION = 5
 DEFAULT_MODEL = "gpt-6-luna"
 PREVIOUS_DEFAULT_MODEL = "gpt-4.1-mini"
 BUDGET_MODELS = frozenset({DEFAULT_MODEL, PREVIOUS_DEFAULT_MODEL, "gpt-4.1-nano", "gpt-4o-mini",
@@ -55,8 +56,20 @@ def strip_review_labels(text, draft):
 
 
 def config():
+    profile, _ = _direct_setting()
+    if profile:
+        return {"enabled": True, "models": [profile]}
     with spaces.enter(None):
         return _config()
+
+
+def _direct_setting() -> tuple[str, int]:
+    import ops
+    if not openai_direct.configured():
+        return "", 0
+    with spaces.enter(None):
+        profile, revision = json.loads(ops.get_setting("openai_posts", '["",0]'))
+    return profile, revision
 
 
 def _config():
@@ -81,11 +94,12 @@ def _save_config(c):
 
 def is_menu_action(action):
     return action in ("compare", "compare_toggle", "compare_set", "compare_default", "compare_refresh",
-                      "compare_pick", "models_set", "models_page", "models_save", "luna_reasoning")
+                      "compare_pick", "models_set", "models_page", "models_save", "luna_reasoning",
+                      "openai_model", "openai_set", "openai_off")
 
 
 def _default_action(c):
-    version = hashlib.sha256(json.dumps(c, sort_keys=True).encode()).hexdigest()[:16]
+    version = _direct_version(c, _direct_setting()[1])
     return f"m:compare_default:{version}"
 
 
@@ -116,7 +130,26 @@ def luna_reasoning():
 
 def request_model(model=None):
     model = model or default_model()
+    if model in openai_direct.PROFILES:
+        return model
     return default_model() if budget_provider() and model not in BUDGET_MODELS else model
+
+
+def draft_model(pinned):
+    """При смене провайдера старый черновик не должен расходовать деньги на прежнем."""
+    if not pinned:
+        return ""
+    direct, _ = _direct_setting()
+    if pinned in openai_direct.PROFILES:
+        return pinned if direct else ""
+    return direct or request_model(pinned)
+
+
+def display_model(model):
+    if model in openai_direct.PROFILES:
+        name, effort = openai_direct.PROFILES[model]
+        return f"OpenAI · {openai_direct.MODELS[name]} · {effort}"
+    return model
 
 
 def draft_selection(post):
@@ -188,22 +221,77 @@ def picker_state():
     return dialog_state.PendingMap(db, "model_picker")
 
 
+def _direct_version(c, revision):
+    # Действия над провайдером устаревают и при смене выбранных моделей AITunnel.
+    return hashlib.sha256(json.dumps([c, revision], sort_keys=True).encode()).hexdigest()[:16]
+
+
+def _direct_menu(action, current):
+    import ops
+    parts = action.split(":")
+    profile, revision = _direct_setting()
+    version = _direct_version(current, revision)
+    if not openai_direct.configured() or parts[-1] != version:
+        return "Настройки изменились. Откройте выбор моделей заново.", view()[1]
+    if parts[1] == "openai_model" and len(parts) == 4 and parts[2] in openai_direct.MODELS:
+        model = parts[2]
+        rows = []
+        for effort, label in openai_direct.EFFORTS.items():
+            choice = f"openai/{model}:{effort}"
+            if choice in openai_direct.PROFILES:
+                mark = "✅ " if profile == choice else ""
+                rows.append([(f"{mark}{label} · {effort}", f"m:openai_set:{model}:{effort}:{version}")])
+        rows.append([("← Отмена", "m:compare")])
+        return (f"OpenAI · {openai_direct.MODELS[model]}\n\nВыберите уровень мышления для постов. "
+                "Нажатие сразу сохранит модель и уровень для всех пространств. "
+                "Чем выше уровень, тем дольше и дороже может быть ответ.", rows)
+    if parts[1] == "openai_off" and len(parts) == 3 and profile:
+        choice = ""
+    elif parts[1] == "openai_set" and len(parts) == 5 and f"openai/{parts[2]}:{parts[3]}" in openai_direct.PROFILES:
+        choice = f"openai/{parts[2]}:{parts[3]}"
+    else:
+        return "Неизвестная модель или уровень мышления.", view()[1]
+    with spaces.enter(None):
+        ops.set_setting("openai_posts", json.dumps([choice, revision + 1]))
+    return view()
+
+
 def view():
     c = config()
     models = c["models"] if c["enabled"] else []
-    text = ("🤖 Модели генерации\nДля всех пространств\n\n" + ("\n".join(models) if models else f"По умолчанию: {default_model()}") +
-            f"\n\nОдин материал — {len(models) or 1} запрос(а) генерации. "
-            "При выборе нескольких моделей бот подготовит отдельный вариант поста от каждой.")
-    rows = [[("☑ Выбрать модели", "m:compare_pick")], [("⭐ Рекомендованная пара", "m:compare_refresh")]]
-    if budget_provider():
+    profile, revision = _direct_setting()
+    text = "🤖 Модели генерации\nДля всех пространств\n\n"
+    rows = []
+    legacy = "AITunnel" if budget_provider() else "провайдер из .env"
+    if profile:
+        model, effort = openai_direct.PROFILES[profile]
+        text += f"OpenAI · {openai_direct.MODELS[model]}\nМышление · {openai_direct.EFFORTS[effort]} ({effort})\nОдин запрос на пост."
+    else:
+        if openai_direct.configured():
+            text += f"Сейчас используется {legacy}.\n"
+        text += (("\n".join(models) if models else f"По умолчанию: {default_model()}") +
+                 f"\n\nОдин материал — {len(models) or 1} запрос(а) генерации. "
+                 "При выборе нескольких моделей бот подготовит отдельный вариант поста от каждой.")
+        rows += [[("☑ Выбрать модели", "m:compare_pick")], [("⭐ Рекомендованная пара", "m:compare_refresh")]]
+    if not profile and budget_provider():
         if luna_reasoning() == "low":
             text += "\n\nРассуждение Luna включено на уровне low."
             rows.append([("Выключить рассуждение Luna", "m:luna_reasoning:none")])
         else:
             text += "\n\nРассуждение Luna выключено."
             rows.append([("Включить рассуждение Luna", "m:luna_reasoning:low")])
-    if models:
+    if models and not profile:
         rows.append([("Модель по умолчанию", _default_action(c))])
+    if openai_direct.configured():
+        version = _direct_version(c, revision)
+        text += "\n\nДля прямого OpenAI выберите модель, затем уровень мышления. Прежние настройки сохранятся."
+        for name, label in openai_direct.MODELS.items():
+            mark = "✅ " if profile and openai_direct.PROFILES[profile][0] == name else ""
+            rows.append([(f"{mark}OpenAI · {label}", f"m:openai_model:{name}:{version}")])
+        if profile:
+            rows.append([(f"↩ Вернуть {legacy}", f"m:openai_off:{version}")])
+    elif budget_provider():
+        text += "\n\nДля подключения OpenAI добавьте OPENAI_API_KEY в .env на сервере."
     if spaces.INSTALLED:
         rows.append([("← Обслуживание", "m:service")])
     return text, rows
@@ -242,8 +330,15 @@ async def menu(toggle=False, enabled=None, refresh=False, *, adapter=None, uid=N
 async def _menu(toggle=False, enabled=None, refresh=False, *, adapter=None, uid=None, action=None):
     key = (adapter.name, str(uid)) if adapter is not None else ("max", str(uid))
     current = config()
+    if action and action.startswith("m:openai_"):
+        picker_state().pop(key, None)
+        return _direct_menu(action, current)
+    profile, direct_revision = _direct_setting()
+    if profile:
+        picker_state().pop(key, None)
+        return view()
     previous = picker_state().get(key)
-    if previous and previous.get("policy") != POLICY_VERSION:
+    if previous and (previous.get("policy") != POLICY_VERSION or previous.get("direct_revision") != direct_revision):
         picker_state().pop(key, None)
         previous = None
     if (enabled is True or action == "m:compare_pick") and previous and previous["before"] == current:
@@ -318,7 +413,7 @@ async def _menu(toggle=False, enabled=None, refresh=False, *, adapter=None, uid=
                 [[("Повторить", "m:compare_pick")], [("← К моделям", "m:compare")]])
     selected = recommended if refresh or not current["models"] else [name for name in current["models"] if name in catalog][:MAX_MODELS]
     ordered = list(dict.fromkeys([*recommended, *selected, *sorted(catalog)]))
-    state = {"policy": POLICY_VERSION, "token": secrets.token_urlsafe(8), "revision": 0, "names": ordered,
+    state = {"policy": POLICY_VERSION, "direct_revision": direct_revision, "token": secrets.token_urlsafe(8), "revision": 0, "names": ordered,
              "selected": selected, "page": 0, "before": current}
     picker_state()[key] = state
     return picker_view(state)

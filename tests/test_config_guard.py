@@ -38,9 +38,15 @@ def test_example_does_not_advertise_settings_the_code_ignores():
     assert not (listed - _vars_read_by_code()), "в образце есть настройки, которых код не читает (например LLM_MODEL)"
 
 
-def test_no_silent_openai_default():
-    source = "\n".join(path.read_text() for path in [ROOT / "core.py", *ROOT.glob("services/*.py")])
-    assert "api.openai.com" not in source
+def test_no_silent_openai_default(monkeypatch):
+    # Ключ AITunnel нельзя отправлять в OpenAI даже при наличии второго ключа.
+    monkeypatch.setattr(core, "PROVIDER", "openai")
+    monkeypatch.setenv("LLM_API_KEY", "legacy-test-key")
+    monkeypatch.setenv("OPENAI_API_KEY", "direct-test-key")
+    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    monkeypatch.setattr(core.httpx, "AsyncClient", lambda **kw: pytest.fail("Не должно быть сетевого запроса"))
+    with pytest.raises(RuntimeError, match="LLM_BASE_URL"):
+        run(core._openai("sys", "text", None))
 
 
 def test_missing_base_url_is_reported(monkeypatch):

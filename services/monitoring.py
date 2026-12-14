@@ -223,7 +223,7 @@ async def status_text(adapter: core.Adapter, include_global=True) -> str:
     lines = [f"🟢 Бот работает {core._ago(now - core.STARTED)}.",
              f"Версия: {await ops.version()}",
              f"Мессенджеры: {', '.join(sorted(platforms)) or 'нет'}",
-             f"Модель для проверки: {comparison.default_model()}", f"Генерация: {last}",
+             f"Модель для проверки: {comparison.display_model(comparison.default_model())}", f"Генерация: {last}",
              f"На согласовании: {pend}" + (f" (старейший ждёт {core._ago(now - oldest)})" if oldest is not None else ""),
              f"За сутки создано черновиков: {day}, опубликовано за неделю: {pub7}"]
     if global_view:

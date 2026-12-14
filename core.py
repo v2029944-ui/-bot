@@ -41,7 +41,7 @@ _SECRET_RES = [re.compile(r"bot\d{5,}:[A-Za-z0-9_-]{20,}"),     # адрес Bot
                re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{30,}"),        # токен Telegram сам по себе
                re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"),             # ключи нейросетей
                re.compile(r"//[^/@\s]+@")]                       # логин:пароль или токен в адресе (GitHub)
-_SECRET_ENVS = ("TG_TOKEN", "MAX_TOKEN", "LLM_API_KEY", "ANTHROPIC_API_KEY")
+_SECRET_ENVS = ("TG_TOKEN", "MAX_TOKEN", "LLM_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY")
 
 
 def redact(text) -> str:
