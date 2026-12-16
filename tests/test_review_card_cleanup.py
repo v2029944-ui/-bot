@@ -45,6 +45,28 @@ def add_draft(did, status="pending", attempt=1, candidates=None):
     core.db.commit()
 
 
+def test_changed_draft_stops_delivery_before_send(monkeypatch):
+    async def scenario():
+        api = Api()
+        adapter = make(api)
+        core.ADAPTERS["max"] = adapter
+        add_draft(93)
+
+        async def change_before_send(*args, preflight, **kwargs):
+            assert preflight()["attempts"] == 1
+            core._set(93, attempts=2)
+            preflight()
+
+        monkeypatch.setattr(adapter, "_send", change_before_send)
+        try:
+            with pytest.raises(RuntimeError, match="Версия черновика изменилась"):
+                await adapter.send_for_approval("1", 93, None, "Черновик")
+        finally:
+            await adapter.http.aclose()
+
+    run(scenario())
+
+
 def track(mid, did, attempt=1, uid=None):
     core.db.execute("INSERT INTO max_draft_ui VALUES (?,?,?)", (mid, did, attempt))
     if uid is not None:

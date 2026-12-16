@@ -33,7 +33,8 @@ async def on_action(adapter, uid, action, draft):
         if mode == "back":
             if slot is None:
                 return False, "Откройте актуальную карточку поста."
-            await adapter.send_menu(str(uid), options[int(slot)]["post"], comparison.approval_rows(did, attempt, int(slot)))
+            rows = comparison.approval_rows(did, attempt, int(slot)) + video_analysis.card_rows(draft)
+            await adapter.send_menu(str(uid), options[int(slot)]["post"], rows)
             return False, ""
 
         items = draft_attachments(draft)

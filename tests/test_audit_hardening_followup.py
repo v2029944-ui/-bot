@@ -1,6 +1,8 @@
 import json
 import os
+import sqlite3
 import time
+from contextlib import closing
 
 import httpx
 import pytest
@@ -123,12 +125,15 @@ def test_startup_clears_old_publication_receipts_and_keeps_deduplication():
     assert saved["published_at"] == 42
 
 
-def test_rate_limit_survives_in_memory_reset(monkeypatch, tg, llm, png):
+def test_rate_limit_survives_new_database_connection(monkeypatch, tg, llm, png):
     monkeypatch.setenv("RATE_LIMIT_PER_HOUR", "1")
     run(core.submit(tg, "9", "Author", "one", png))
-    core._HITS.clear()
-    with pytest.raises(core.RateLimited):
-        run(core.submit(tg, "9", "Author", "two", png))
+    with closing(sqlite3.connect(core.DATA / "drafts.db")) as reopened, monkeypatch.context() as patch:
+        reopened.row_factory = sqlite3.Row
+        patch.setattr(core, "db", reopened)
+        with pytest.raises(core.RateLimited):
+            run(core.submit(tg, "9", "Author", "two", png))
+        assert reopened.execute("SELECT COUNT(*) FROM rate_events").fetchone()[0] == 1
 
 
 def test_candidate_tests_do_not_receive_production_secrets(monkeypatch, tmp_path):

@@ -392,7 +392,7 @@ class Max(core.Adapter):
                     if replacement is not None:
                         source_rows += [[b for b in row if spaces.payload(b).startswith("d:source:")]
                                         for row in payload["buttons"]]
-                        shortcut_rows += [[b for b in row if spaces.payload(b) in ("m:admin", "w:0:m:pending:all")]
+                        shortcut_rows += [[b for b in row if spaces.payload(b) in ("m:admin", "m:pending:all")]
                                           for row in payload["buttons"]]
                         continue
                     if remove_payload is not None:
@@ -892,7 +892,7 @@ class Max(core.Adapter):
             await self._send_approval(approver, did, photo, post, silent, video, media, resume)
 
     async def _send_approval(self, approver, did, photo, post, silent, video, media, resume):
-        expected_attempt = None
+        expected_attempt: int | None = None
 
         def require_access():
             current = core.get(did)
@@ -1369,7 +1369,10 @@ class Max(core.Adapter):
             if source_key:
                 raise RuntimeError("Бот перезапускается; материал сохранён в очереди")
             return await self.notify(uid, "🔄 Бот перезапускается. Пришлите материал через минуту.")
-        if not core.caption_ok(body.get("text")):  # единственное, что отвечаем сотруднику в тихом режиме
+        caption_ok = core.caption_ok(body.get("text"))
+        if videos:
+            caption_ok = video_analysis.accept_video(caption_ok, source_key)
+        if not caption_ok:
             return await self.notify(uid, core.CAPTION_ASK)
         progress_mid = None
         if not quiet and core.confirm_mode() != "off":

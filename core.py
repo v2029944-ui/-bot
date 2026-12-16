@@ -1,28 +1,20 @@
 """Совместимый интерфейс сервисов, настройки и состояние текущего пространства."""
 import asyncio
-import base64
-import io
-import json
 import logging
 import os
 import re
-import shutil
 import sqlite3
-import subprocess
 import time
-import uuid
 from collections.abc import MutableMapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
-from PIL import Image, ImageDraw, ImageOps, UnidentifiedImageError
+from PIL import Image
 
-import comparison
 import configuration
 import dialog_state
 import post_footer
-import resources
 import schema
 import spaces
 
@@ -263,7 +255,6 @@ class PermanentGeneration(RuntimeError):
     """The provider rejected the request permanently; automatic retry is useless."""
 
 
-_HITS: dict[str, list[float]] = {}
 _RL_ALERT: dict[str, float] = {}
 RATE_EVENT_TTL = 8 * 86400  # keep source-key idempotency longer than the 7-day material queue
 

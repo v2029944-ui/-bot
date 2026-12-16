@@ -168,14 +168,36 @@ def test_people_confirmation_expires_after_cancel_and_reopen(tg, action):
     assert core.role_of(tg, "77") == ("adm" if action.startswith("prole") else None)
 
 
-def test_people_confirmation_cannot_apply_to_changed_membership(tg):
+@pytest.mark.parametrize("action", ["prole:adm", "pdel"])
+def test_people_confirmation_cannot_apply_to_changed_membership(tg, monkeypatch, action):
+    from services import people
+
+    monkeypatch.setattr(people, "time", SimpleNamespace(time=lambda: 1234.0))
     core._add_person(tg, "77", "Member", "member")
-    _, rows = run(core.on_menu(tg, "1", "m:prole:adm:77"))
+    _, rows = run(core.on_menu(tg, "1", f"m:{action}:77"))
     payload = rows[0][0][1]
     core._remove_person(tg, "77", "Member")
     core._add_person(tg, "77", "Re-added", "member")
     assert "больше не действует" in run(core.on_menu(tg, "1", payload))[0]
-    assert "77" not in tg.admins
+    assert core.role_of(tg, "77") == "member"
+
+
+def test_people_confirmation_survives_change_to_another_member(tg):
+    core._add_person(tg, "77", "Member", "member")
+    _, rows = run(core.on_menu(tg, "1", "m:prole:adm:77"))
+    core._add_person(tg, "177", "Other", "member")
+    run(core.on_menu(tg, "1", rows[0][0][1]))
+    assert core.role_of(tg, "77") == "adm"
+
+
+def test_returning_max_admin_cannot_use_old_confirmation(mx):
+    core._add_person(mx, "77", "Member", "member")
+    core._add_person(mx, "88", "Admin", "adm")
+    _, rows = run(core.on_menu(mx, "88", "m:pdel:77"))
+    core._remove_person(mx, "88", "Admin")
+    core._add_person(mx, "88", "Admin", "adm")
+    assert "больше не действует" in run(core.on_menu(mx, "88", rows[0][0][1]))[0]
+    assert core.role_of(mx, "77") == "member"
 
 
 def test_people_pages_reach_every_member_and_obey_text_budget(tg):

@@ -95,7 +95,7 @@ def material_failure_recipients(adapter, sid):
         return "global_staff", list(getattr(root, "global_admins", core._base_admins(root)))
 
 
-def stage_material_failure(adapter, event_key, uid, source_mid, sid, created, attempts, reason,
+def stage_material_failure(event_key, uid, source_mid, sid, created, attempts, reason,
                            user_text=None, staff_text=None, staff_kind=None, staff_uids=(),
                            now=None, db=None):
     """Stage only SQLite writes; caller resolves recipients and commits with the terminal state change."""
@@ -228,7 +228,7 @@ class Worker:
         db = spaces.queue_db()
         try:
             stage_material_failure(
-                self.adapter, row["event_key"], row["uid"], mid, sid, row["created"], attempt, reason,
+                row["event_key"], row["uid"], mid, sid, row["created"], attempt, reason,
                 user_text="⚠️ Материал не удалось поставить в очередь обработки. Отправьте его заново.",
                 staff_text=(f"⚠️ Материал пользователя {row['uid']} не удалось передать в очередь за 7 дней. "
                             f"mid={mid or 'неизвестен'}, попыток={attempt}. Попросите отправить материал заново."),

@@ -1,4 +1,4 @@
-"""Разбор видео со звуком для черновиков на согласовании."""
+"""Разбор видео со звуком при приёме материала и по запросу администратора."""
 import base64
 import json
 import re
@@ -7,9 +7,13 @@ from pathlib import Path
 from secrets import token_urlsafe
 from tempfile import TemporaryDirectory
 
+import httpx
+
 import command_context
 import comparison
 import core
+import dialog_state
+import max_queue
 import ops
 import resources
 import spaces
@@ -20,12 +24,16 @@ from services.media import draft_attachments
 MODELS = ("gemini-2.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", openai_direct.ASTRA)
 LABELS = ("Gemini 2.5 Flash-Lite", "Gemini 3.1 Flash-Lite", "Gemini 3.5 Flash-Lite", "OpenAI · GPT-6.3 Astra")
 SETTING = "video_analysis_model"
-RUN = re.compile(r"video_run_([0-9]{1,2})_(o?[0-9]{1,12})_([\w-]{1,16})", re.ASCII)
+MODE_SETTING = "video_analysis_mode"
+MODES = {"auto": "Автоматический", "manual": "Ручной", "economy": "Экономный"}
+MODE_ACTIONS = {"video_mode", "video_mode_set", "video_mode_confirm"}
+RUN = re.compile(r"video_run_([0-9]{1,2})_(o?[0-9]{1,12}(?:m[0-9]{1,12})?)_([\w-]{1,16})", re.ASCII)
 VIEW = re.compile(r"video_notes_([0-9]{1,2})")
 ANALYSIS_BYTES = 12 * 1024 * 1024  # leave room for Base64 in a 20 MB inline request
 SUMMARY_CHARS = 900
 UNAVAILABLE = "Для разбора видео нужны OpenAI или AITunnel и включённая обработка изображений (LLM_VISION=1)."
 UNKNOWN = "Ответ на прошлый разбор потерян. Проверьте расходы у провайдера перед платным повтором."
+CHANGED = "Настройки изменились. Откройте разбор видео заново."
 PROMPT = (
     "Кратко опиши работу в ролике для редактора поста мастерской. Дай до 900 знаков по-русски. "
     "Раздели, что явно говорит мастер, что видно и какие детали неясны. "
@@ -34,8 +42,36 @@ PROMPT = (
 )
 
 
-def available():
+def _configured():
     return (openai_direct.configured() or comparison.budget_provider()) and core.env("LLM_VISION", "1") != "0"
+
+
+def available():
+    return _configured() and mode() != "economy"
+
+
+def _mode_setting() -> tuple[str, int, str]:
+    with spaces.enter(None):
+        name, version, model = json.loads(ops.get_setting(MODE_SETTING, '["manual",0,""]'))
+    return name, version, model
+
+
+def mode() -> str:
+    name, _, approved = _mode_setting()
+    if name == "auto":
+        if not _configured() or MODELS[_selection()[0]] != approved:
+            return "manual"
+        if approved != openai_direct.ASTRA and not comparison.budget_provider():
+            return "manual"
+    return name
+
+
+def _save_mode(name):
+    # Согласие на автоматическую отправку относится только к показанной модели.
+    model = MODELS[_selection()[0]] if name == "auto" else ""
+    value = json.dumps([name, _mode_setting()[1] + 1, model])
+    core.db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)", (MODE_SETTING, value))
+    return f"Сохранено. Режим «{MODES[name]}»."
 
 
 def _setting_key():
@@ -45,7 +81,9 @@ def _setting_key():
 
 def _revision(revision):
     # Прежняя кнопка Gemini никогда не подтверждает платную отправку ролика в OpenAI.
-    return f"o{revision}" if openai_direct.configured() else str(revision)
+    version = _mode_setting()[1]
+    prefix = f"o{revision}" if openai_direct.configured() else str(revision)
+    return f"{prefix}m{version}" if version else prefix
 
 
 def _selection() -> tuple[int, int]:
@@ -54,9 +92,62 @@ def _selection() -> tuple[int, int]:
     return index, revision
 
 
+def status():
+    if not _configured():
+        return "Разбор видео недоступен."
+    if mode() == "economy":
+        return "Разбор видео · Экономный · только кадры"
+    return f"Разбор видео · {MODES[mode()]} · {LABELS[_selection()[0]]}"
+
+
+def mode_menu(parts, uid):
+    back = [[("← Обслуживание", "m:service")]]
+    pending = dialog_state.PendingMap(core.db, "video_auto_confirm")
+    key = ("max", uid)
+    saved = pending.pop(key, None)
+    if not _configured():
+        return UNAVAILABLE, back
+    index, revision = _selection()
+    version = _revision(revision)
+    message = ""
+    if parts[1] != "video_mode":
+        if len(parts) != 4 or parts[2] != version:
+            message = "Настройки изменились. Выберите режим заново."
+        elif parts[1] == "video_mode_confirm":
+            if saved != ":".join(parts):
+                message = "Подтверждение устарело. Выберите режим заново."
+            else:
+                message = command_context.mutate(MODE_SETTING, lambda: _save_mode("auto"))
+        elif parts[3] not in MODES:
+            message = "Неизвестный режим."
+        elif parts[3] == mode() == _mode_setting()[0]:
+            message = "Этот режим уже выбран."
+        elif parts[3] == "auto":
+            confirm = f"m:video_mode_confirm:{version}:{token_urlsafe(8)}"
+            pending[key] = confirm
+            label = LABELS[index] if MODELS[index] == openai_direct.ASTRA else "AITunnel · " + LABELS[index]
+            text = ("Включить автоматический разбор для всех пространств?\n\n"
+                    f"Бот отправит в {label} каждый входящий ролик со звуком, включая видео в альбомах. "
+                    "Это платно. Каждый ролик оплачивается отдельно. Подпись к видео станет необязательной.\n\n"
+                    f"Сводку и кадры получит {_writer(comparison.default_model())}. Генерация поста оплачивается отдельно. "
+                    "Публикацию по-прежнему подтверждает администратор.")
+            return text, [[("Включить для всех пространств", confirm)], [("← Отмена", "m:video_mode")]]
+        else:
+            message = command_context.mutate(MODE_SETTING, lambda: _save_mode(parts[3]))
+
+    current, version = mode(), _revision(revision)
+    text = (f"Режим разбора видео для всех пространств · {LABELS[index]}\n\n"
+            "Автоматический — полный разбор каждого нового ролика до создания поста.\n"
+            "Ручной — сначала кадры, разбор со звуком по кнопке.\n"
+            "Экономный — только кадры, без полного разбора и сводок.")
+    rows = [[(f"{'✅ ' if current == name else ''}{label}", f"m:video_mode_set:{version}:{name}")]
+            for name, label in MODES.items()]
+    return (message + "\n\n" if message else "") + text, rows + back
+
+
 def model_menu(parts):
     back = [[("← Обслуживание", "m:service")]]
-    if not available():
+    if not _configured():
         return UNAVAILABLE, back
     indices = ([3] if openai_direct.configured() else []) + ([0, 1, 2] if comparison.budget_provider() else [])
     message = ""
@@ -70,6 +161,8 @@ def model_menu(parts):
                 return "Выбор уже изменился. Используйте актуальные кнопки."
             index = int(parts[3])
             if index != current:
+                if _mode_setting()[0] == "auto":
+                    _save_mode("manual")
                 core.db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)",
                                 (_setting_key(), json.dumps([index, revision + 1])))
             return f"Выбрана {LABELS[index]}."
@@ -78,18 +171,34 @@ def model_menu(parts):
     current, revision = _selection()
     rows = [[(f"{'✅ ' if index == current else ''}{LABELS[index]}", f"m:video_model_set:{_revision(revision)}:{index}")]
             for index in indices]
-    return message + "Модель разбора видео для всех пространств. Один разбор использует выбранную модель.", rows + back
+    text = "Модель разбора видео для всех пространств.\n" + status()
+    if mode() == "auto":
+        text += "\nПри смене модели включится ручной режим. Авторазбор нужно будет подтвердить заново."
+    return message + text, rows + back
 
 
-def _videos(draft):
-    return {number: item["path"] for number, item in enumerate(draft_attachments(draft), 1) if item["type"] == "video"}
+def _writer(model):
+    if model in openai_direct.PROFILES:
+        return "OpenAI"
+    return "AITunnel" if comparison.budget_provider() else "провайдер постов"
+
+
+def _videos(items):
+    return {number: item["path"] for number, item in enumerate(items, 1) if item["type"] == "video"}
 
 
 def card_rows(draft):
-    if (available() and not core._parse_marks(draft.get("published_to")) and draft.get("publish_progress") in (None, "", "{}")
-            and (draft.get("video") or _videos(draft))):
-        return [[("🎬 Разобрать видео", f"d:video_analysis:{draft['id']}:{draft['attempts']}")]]
-    return []
+    if (not available() or core._parse_marks(draft.get("published_to"))
+            or draft.get("publish_progress") not in (None, "", "{}") or not (videos := _videos(draft_attachments(draft)))):
+        return []
+    analyses = _analyses(draft)
+    states = [analyses.get(path, {}).get("state") for path in videos.values()]
+    label = "🎬 Разобрать видео"
+    if any(state in ("sending", "unknown", "failed") for state in states):
+        label = "⚠️ Не все видео разобраны" if len(states) > 1 else "⚠️ Видео не разобрано"
+    elif all(state == "ready" for state in states):
+        label = "🎬 Сводки видео" if len(states) > 1 else "🎬 Сводка видео"
+    return [[(label, f"d:video_analysis:{draft['id']}:{draft['attempts']}")]]
 
 
 def _analyses(draft):
@@ -103,22 +212,78 @@ def retained(draft, items):
 
 
 def notes(draft):
-    analyses = _analyses(draft)
-    if not analyses:
+    return _notes(_videos(draft_attachments(draft)), _analyses(draft))
+
+
+def _notes(videos, analyses):
+    if not analyses or not available():
         return ""
-    return "\n".join(f"Видео №{number}: {analyses[path]['summary']}" for number, path in _videos(draft).items()
+    return "\n".join(f"Видео №{number}: {analyses[path]['summary']}" for number, path in videos.items()
                      if analyses.get(path, {}).get("summary"))
 
 
+def _checkpoint(path, entry):
+    """Состояние переживает перезапуск вместе с исходниками в кэше очереди MAX."""
+    if path is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_suffix(".part")
+        temp.write_text(json.dumps(entry, ensure_ascii=False), encoding="utf-8")
+        temp.replace(path)
+
+
+def accept_video(caption_ok, source_key):
+    """Фиксируем приём до скачивания. Повтор очереди не должен заново требовать подпись."""
+    receipt = max_queue.cache_dir(source_key) / "video-mode.json" if source_key else None
+    if receipt and receipt.exists():
+        return True
+    automatic = mode() == "auto"
+    if not caption_ok and not automatic:
+        return False
+    _checkpoint(receipt, {"version": _revision(_selection()[1]) if automatic else ""})
+    return True
+
+
+async def prepare(items: list[dict], source_key: str | None) -> tuple[str, str]:
+    """Номер вложения стабилен при повторе очереди, путь подготовленного MP4 каждый раз новый."""
+    videos = _videos(items)
+    if not videos:
+        return "{}", ""
+    analyses = {}
+    index, revision = _selection()
+    version = _revision(revision)
+    if source_key:
+        receipt = max_queue.cache_dir(source_key) / "video-mode.json"
+        if receipt.exists():
+            # Включение авторазбора не даёт разрешение на отправку материалов из старой очереди.
+            version = json.loads(receipt.read_text(encoding="utf-8"))["version"]
+    for number, path in videos.items():
+        cache = max_queue.cache_dir(source_key) / f"video-{number}.json" if source_key else None
+        if cache and cache.exists():
+            entry = json.loads(cache.read_text(encoding="utf-8"))
+            if entry["state"] == "sending":
+                entry["state"] = "unknown"
+        elif mode() == "auto" and version == _revision(_selection()[1]):
+            entry = {"state": "sending", "token": token_urlsafe(8), "model": MODELS[index]}
+            _checkpoint(cache, entry)
+            await _read(path, MODELS[index], version, entry)
+            _checkpoint(cache, entry)
+        else:
+            continue
+        analyses[path] = entry
+    return json.dumps(analyses, ensure_ascii=False), _notes(videos, analyses)
+
+
 async def on_action(adapter, uid, action, draft):
-    if adapter.name != "max" or not available():
+    if adapter.name != "max" or not _configured():
         return False, UNAVAILABLE
+    if mode() == "economy":
+        return False, "В экономном режиме используются только кадры. Полный разбор отключён."
     if core._parse_marks(draft.get("published_to")) or draft.get("publish_progress") not in (None, "", "{}"):
         return False, "Публикация уже началась. Видеосводку менять поздно."
     if action == "video_close":
         return False, ""
     did, attempt = draft["id"], draft["attempts"]
-    videos = _videos(draft)
+    videos = _videos(draft_attachments(draft))
     if not videos:
         return False, "В этом черновике нет видео."
     analyses = _analyses(draft)
@@ -134,7 +299,7 @@ async def on_action(adapter, uid, action, draft):
         entry = analyses.get(videos.get(number), {})
         if not entry.get("summary"):
             return False, "Сводки для этого видео пока нет."
-        rows = [[("✍️ Переписать по сводке", f"d:video_use:{did}:{attempt}")],
+        rows = [[("✍️ Переписать по сводке (платно)", f"d:video_use:{did}:{attempt}")],
                 [("← К разбору видео", f"d:video_analysis:{did}:{attempt}")]]
         await adapter.send_menu(str(uid), f"Сводка видео №{number} · {entry['model']}\n\n{entry['summary']}", rows)
         return False, ""
@@ -142,21 +307,26 @@ async def on_action(adapter, uid, action, draft):
     if not match or match[2] != _revision(revision) or not (path := videos.get(int(match[1]))):
         return False, "Кнопка устарела. Откройте разбор видео заново."
     entry = analyses.get(path, {})
-    if match[3] != entry.get("token", "new"):
+    if match[3] != entry.get("token", "new") or (entry.get("model") == MODELS[index] and entry.get("state") == "ready"):
         return False, "Кнопка устарела. Откройте разбор видео заново."
-    return await core._guard(_run(adapter, uid, draft, path, index, analyses))
+    return await core._guard(_run(adapter, uid, draft, path, index, match[2], analyses))
 
 
 async def _menu(adapter, uid, draft, videos, analyses, index, revision):
     did, attempt = draft["id"], draft["attempts"]
     provider = "OpenAI" if MODELS[index] == openai_direct.ASTRA else "AITunnel"
-    lines = [f"Разбор видео · {LABELS[index]}",
-             f"Бот отправит выбранный ролик со звуком в {provider} и сохранит сводку."]
-    post_model = comparison.draft_model(draft.get("selected_model")) or comparison.default_model()
-    writer = "OpenAI" if post_model in openai_direct.PROFILES else ("AITunnel" if comparison.budget_provider() else "провайдер постов")
-    lines.append(f"Затем {writer} получит сводку и перепишет пост. Генерация текста оплачивается отдельно.")
+    lines = [f"Разбор видео · {LABELS[index]}"]
+    if all(analyses.get(path, {}).get("state") == "ready" and analyses[path]["model"] == MODELS[index]
+           for path in videos.values()):
+        lines.append("Сводки готовы. Откройте их бесплатно. При правке текста видео повторно не отправляется.")
+    else:
+        post_model = comparison.draft_model(draft.get("selected_model")) or comparison.default_model()
+        lines.append(f"Бот отправит выбранный ролик со звуком в {provider} и сохранит сводку.")
+        lines.append(f"Затем {_writer(post_model)} получит сводку и перепишет пост. Генерация текста оплачивается отдельно.")
     if any(analyses.get(path, {}).get("state") in ("sending", "unknown") for path in videos.values()):
         lines.append(UNKNOWN)
+    if any(analyses.get(path, {}).get("state") == "failed" for path in videos.values()):
+        lines.append("⚠️ Не удалось получить новую сводку. Повторный разбор оплачивается отдельно.")
     rows = []
     for number, path in videos.items():
         entry = analyses.get(path, {})
@@ -173,7 +343,7 @@ async def _menu(adapter, uid, draft, videos, analyses, index, revision):
     return False, ""
 
 
-async def _run(adapter, uid, draft, path, index, analyses):
+async def _run(adapter, uid, draft, path, index, version, analyses):
     did, attempt = draft["id"], draft["attempts"]
     current = core.get(did)
     if (not current or current["attempts"] != attempt or current.get("video_analysis") != draft.get("video_analysis")
@@ -185,26 +355,35 @@ async def _run(adapter, uid, draft, path, index, analyses):
     try:
         # Save before the paid request. A callback replay or process restart cannot resend it.
         core._set(did, video_analysis=json.dumps(analyses, ensure_ascii=False))
-        try:
-            summary = await _summarize(path, model)
-        except core.AmbiguousGeneration:
-            entry["state"] = "unknown"
-            return False, UNKNOWN
-        except (core.BadImage, core.PermanentGeneration, core.IncompleteGeneration, OSError, RuntimeError) as exc:
-            entry["state"] = "failed"
-            return False, f"Не удалось разобрать видео. {core.err(exc)}"
-        entry.update(summary=summary, model=model, state="ready")
+        if error := await _read(path, model, version, entry):
+            return False, error
     finally:
         core._set(did, status="pending", video_analysis=json.dumps(analyses, ensure_ascii=False))
     ok, message = await core._regenerate(adapter, uid, did, attempt=attempt)
     return (True, message) if ok else (False, f"Сводка сохранена. {message} Новый текст можно запросить из сводки.")
 
 
-async def _summarize(path, model):
+async def _read(path, model, version, entry):
     async with resources.slot("video_analysis", 1):
-        if model == openai_direct.ASTRA:
-            async with resources.slot("llm", 3):
-                return (await openai_direct.summarize_video(Path(path), PROMPT))[:SUMMARY_CHARS]
+        # Пока ролик ожидал своей очереди, администратор мог поменять модель или режим.
+        if not available() or version != _revision(_selection()[1]):
+            entry["state"] = "failed"
+            return CHANGED
+        try:
+            summary = await _summarize(path, model)
+        except (core.AmbiguousGeneration, httpx.HTTPError, json.JSONDecodeError, TimeoutError):
+            entry["state"] = "unknown"
+            return UNKNOWN
+        except (core.BadImage, OSError, RuntimeError) as exc:
+            entry["state"] = "failed"
+            return f"Не удалось разобрать видео. {core.err(exc)}"
+        entry.update(summary=summary, model=model, state="ready")
+        return ""
+
+
+async def _summarize(path, model):
+    version = _revision(_selection()[1])
+    if model != openai_direct.ASTRA:
         if not comparison.budget_provider():
             raise core.PermanentGeneration("Для этой модели разбора нужен AITunnel.")
         encoded = await resources.media(_inline_video, Path(path))
@@ -213,9 +392,13 @@ async def _summarize(path, model):
         payload = {"model": model, "messages": [{"role": "user", "content": content}]}
         if model != MODELS[0]:
             payload["reasoning_effort"] = "minimal"
-        async with resources.slot("llm", 3):
-            summary = await chat_completion(payload, max_tokens=800, include_error_detail=False)
-    return summary[:SUMMARY_CHARS]
+    async with resources.slot("llm", 3):
+        # Подготовка MP4 и ожидание общего лимита LLM тоже могут занять время.
+        if not available() or version != _revision(_selection()[1]):
+            raise core.PermanentGeneration(CHANGED)
+        if model == openai_direct.ASTRA:
+            return (await openai_direct.summarize_video(Path(path), PROMPT))[:SUMMARY_CHARS]
+        return (await chat_completion(payload, max_tokens=800, include_error_detail=False))[:SUMMARY_CHARS]
 
 
 def _inline_video(path: Path) -> str:

@@ -9,6 +9,7 @@ import core
 import ops
 import resources
 import spaces
+from services import video_analysis
 from services.media import discard_media, prepare_attachment
 
 
@@ -127,13 +128,15 @@ async def _submit(adapter: core.Adapter, author_id: str, author_name: str, text:
         rm()
         raise
     try:
-        post = await core.generate_options(path, text, video=bool(vpath))
+        analyses, notes = await video_analysis.prepare([{"type": "video", "path": vpath}] if vpath else [], source_key)
+        post = await core.generate_options(path, text, video=bool(vpath), video_notes=notes)
     except BaseException:  # в том числе отмена при остановке: иначе файлы висят на диске навсегда
         rm()
         raise
     cur = core.db.execute(
-        "INSERT INTO drafts(platform,author_id,author_name,source_text,photo,video,post,created,source_key) VALUES(?,?,?,?,?,?,?,?,?)",
-        (adapter.name, author_id, author_name, text, path, vpath, post, time.time(), source_key))
+        """INSERT INTO drafts(platform,author_id,author_name,source_text,photo,video,post,created,source_key,video_analysis)
+           VALUES(?,?,?,?,?,?,?,?,?,?)""",
+        (adapter.name, author_id, author_name, text, path, vpath, post, time.time(), source_key, analyses))
     core.db.commit()
     did = cur.lastrowid
     if isinstance(post, comparison.Options):
@@ -175,10 +178,12 @@ async def _submit_album(adapter, author_id, author_name, text, items, source_key
         await core._check_rate(adapter, author_id, author_name, source_key)  # один альбом — один пост
         preview = await resources.media(core.album_preview, media, discard=discard_media)
         files.add(preview)
-        post = await core.generate_options(preview, text, media=media)
+        analyses, notes = await video_analysis.prepare(media, source_key)
+        post = await core.generate_options(preview, text, media=media, video_notes=notes)
         cur = core.db.execute(
-            "INSERT INTO drafts(platform,author_id,author_name,source_text,photo,media,post,created,source_key) VALUES(?,?,?,?,?,?,?,?,?)",
-            (adapter.name, author_id, author_name, text, preview, json.dumps(media), post, time.time(), source_key))
+            """INSERT INTO drafts(platform,author_id,author_name,source_text,photo,media,post,created,source_key,video_analysis)
+               VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            (adapter.name, author_id, author_name, text, preview, json.dumps(media), post, time.time(), source_key, analyses))
         core.db.commit()
         did = cur.lastrowid
         if isinstance(post, comparison.Options):

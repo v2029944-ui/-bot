@@ -168,7 +168,7 @@ def install():
     core.db = Database()
     core.DATA, core.PHOTOS, core.VIDEOS = Folder(), Folder("photos"), Folder("videos")
     for name in ("ADAPTERS", "WAITING", "WAITING_EDIT", "WAITING_REJECT", "WAITING_MEDIA",
-                 "_HITS", "_RL_ALERT", "_ALERT_LAST", "LLM_STATE"):
+                 "_RL_ALERT", "_ALERT_LAST", "LLM_STATE"):
         original = getattr(core, name)
         root().memories[name] = original
         setattr(core, name, Mapping(name, original))

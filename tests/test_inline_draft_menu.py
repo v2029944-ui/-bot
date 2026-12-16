@@ -4,6 +4,7 @@ import httpx
 import pytest
 from conftest import run
 from test_admin_menu_button import Api, buttons, make
+from test_video_and_modes import mp4 as mp4
 
 import comparison
 import core
@@ -40,7 +41,8 @@ def test_change_length_and_back_replace_buttons_under_post(monkeypatch, png, llm
 
 
 @pytest.mark.parametrize("compare", [False, True])
-def test_attachment_panel_updates_same_card_and_restores_approval_buttons(monkeypatch, png, llm, compare):
+@pytest.mark.parametrize("video", [False, True])
+def test_attachment_panel_updates_same_card_and_restores_approval_buttons(monkeypatch, png, mp4, llm, compare, video):
     async def scenario():
         api = Api()
         adapter = make(api)
@@ -50,13 +52,18 @@ def test_attachment_panel_updates_same_card_and_restores_approval_buttons(monkey
             return "photo-token"
 
         monkeypatch.setattr(adapter, "_upload_image", upload)
+        monkeypatch.setattr(adapter, "_upload_video", upload)
+        monkeypatch.setattr(core, "PROVIDER", "openai")
+        monkeypatch.setenv("OPENAI_API_KEY", "test-direct-only")
         if compare:
             ops.set_setting("model_comparison", json.dumps({"enabled": True, "models": ["gpt-4.1-mini", "gpt-4o-mini"]}))
             llm.reply = lambda system, text: "Пост от " + comparison.MODEL.get()
-        did = await core.submit(adapter, "9", "Анна", "Описание работы", png)
+        did = await core.submit(adapter, "9", "Анна", "Описание работы", mp4 if video else png,
+                                kind="video" if video else "photo")
         mid = f"m{api.n}"
         original = api.of("POST")[-1][3]
         approval_buttons = buttons(original)
+        assert any(b["payload"] == f"d:video_analysis:{did}:1" for b in approval_buttons) == video
         count = len(api.of("POST"))
 
         async def click(action):
