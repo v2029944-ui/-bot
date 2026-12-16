@@ -1369,7 +1369,7 @@ class Max(core.Adapter):
             if source_key:
                 raise RuntimeError("Бот перезапускается; материал сохранён в очереди")
             return await self.notify(uid, "🔄 Бот перезапускается. Пришлите материал через минуту.")
-        if not core.caption_ok(body.get("text")):  # единственное, что отвечаем сотруднику в тихом режиме
+        if not core.caption_ok(body.get("text")) and not (videos and video_analysis.mode() == "auto"):
             return await self.notify(uid, core.CAPTION_ASK)
         progress_mid = None
         if not quiet and core.confirm_mode() != "off":

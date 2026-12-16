@@ -355,7 +355,7 @@ async def _regenerate_inner(adapter: core.Adapter, user_id, did: int, comment: s
             generate = core.generate_options if compare or candidates else core.generate_post
             previous = {o["model"]: o["post"] for o in candidates if o.get("post")}
             extra = {"previous": previous} if generate is core.generate_options else {}
-            if video_analysis.available() and (notes := video_analysis.notes(d)):
+            if notes := video_analysis.notes(d):
                 extra["video_notes"] = notes
             post = await generate(d["photo"], d["source_text"], prev=d["post"], comment=comment,
                                        video=bool(d.get("video")), media=core.draft_media(d), post_length=length, **extra)

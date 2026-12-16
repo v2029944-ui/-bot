@@ -19,6 +19,7 @@ MANAGEMENT_ACTIONS = {
     "admin", "menu", "status", "check_llm", "inbox", "inretry", "upd", "updgo", "service", "channels",
     "spaces", "space_add", "space", "space_fields", "space_edit", "space_save", "space_check",
     "spaces_archive", "space_archive", "space_restore", "space_apply", "video_model", "video_model_set",
+    *video_analysis.MODE_ACTIONS,
 }
 COMMON_RULE_ACTIONS = {"common_rules", "common_rules_set", "common_rule_set", "common_add", "common_del",
                        "common_prompt", "common_prompt_edit", "common_prompt_set"}
@@ -216,6 +217,8 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
         return cancel_input(adapter, uid, payload)
     parts = payload.split(":")
     act = parts[1] if len(parts) > 1 else "menu"
+    if act not in video_analysis.MODE_ACTIONS and core.is_global_admin(adapter, uid):
+        dialog_state.PendingMap(core.db, "video_auto_confirm").pop((adapter.name, uid), None)
     if act in ("root_mode", "root_workspace"):
         if not spaces.INSTALLED or not core.is_global_admin(adapter, uid):
             return core.SUBMISSION_HELP, None
@@ -290,12 +293,16 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
         rows = [[("📊 Статус", "m:status"), ("📥 Очередь материалов", "m:inbox")]]
         if core.is_global_admin(adapter, uid):
             rows += [[("🤖 Модели генерации", "m:compare"), ("🎬 Модель разбора видео", "m:video_model")],
+                     [("🎛 Режим разбора видео", "m:video_mode")],
                      [("Проверить каналы", "m:channels")],
                      [("🔄 Обновить", "m:upd")]]
+            return "Обслуживание\n\n" + video_analysis.status(), rows
         return "Обслуживание", rows
-    if act in ("video_model", "video_model_set"):
+    if act in ("video_model", "video_model_set") or act in video_analysis.MODE_ACTIONS:
         if adapter.name != "max" or not core.is_global_admin(adapter, uid):
-            return "⛔ Модель разбора видео меняет главный администратор.", None
+            return "⛔ Настройки разбора видео меняет главный администратор.", None
+        if act in video_analysis.MODE_ACTIONS:
+            return video_analysis.mode_menu(parts, uid)
         return video_analysis.model_menu(parts)
     if act == "channels":
         return await spaces.channels_menu(adapter, uid, parts)
