@@ -33,6 +33,7 @@ ANALYSIS_BYTES = 12 * 1024 * 1024  # leave room for Base64 in a 20 MB inline req
 SUMMARY_CHARS = 900
 UNAVAILABLE = "Для разбора видео нужны OpenAI или AITunnel и включённая обработка изображений (LLM_VISION=1)."
 UNKNOWN = "Ответ на прошлый разбор потерян. Проверьте расходы у провайдера перед платным повтором."
+CHANGED = "Настройки изменились. Откройте разбор видео заново."
 PROMPT = (
     "Кратко опиши работу в ролике для редактора поста мастерской. Дай до 900 знаков по-русски. "
     "Раздели, что явно говорит мастер, что видно и какие детали неясны. "
@@ -350,7 +351,7 @@ async def _read(path, model, version, entry):
         # Пока ролик ожидал своей очереди, администратор мог поменять модель или режим.
         if not available() or version != _revision(_selection()[1]):
             entry["state"] = "failed"
-            return "Настройки изменились. Откройте разбор видео заново."
+            return CHANGED
         try:
             summary = await _summarize(path, model)
         except (core.AmbiguousGeneration, httpx.HTTPError, json.JSONDecodeError, TimeoutError):
@@ -364,20 +365,23 @@ async def _read(path, model, version, entry):
 
 
 async def _summarize(path, model):
-    if model == openai_direct.ASTRA:
-        async with resources.slot("llm", 3):
-            return (await openai_direct.summarize_video(Path(path), PROMPT))[:SUMMARY_CHARS]
-    if not comparison.budget_provider():
-        raise core.PermanentGeneration("Для этой модели разбора нужен AITunnel.")
-    encoded = await resources.media(_inline_video, Path(path))
-    content = [{"type": "text", "text": PROMPT},
-               {"type": "video_url", "video_url": {"url": f"data:video/mp4;base64,{encoded}"}}]
-    payload = {"model": model, "messages": [{"role": "user", "content": content}]}
-    if model != MODELS[0]:
-        payload["reasoning_effort"] = "minimal"
+    version = _revision(_selection()[1])
+    if model != openai_direct.ASTRA:
+        if not comparison.budget_provider():
+            raise core.PermanentGeneration("Для этой модели разбора нужен AITunnel.")
+        encoded = await resources.media(_inline_video, Path(path))
+        content = [{"type": "text", "text": PROMPT},
+                   {"type": "video_url", "video_url": {"url": f"data:video/mp4;base64,{encoded}"}}]
+        payload = {"model": model, "messages": [{"role": "user", "content": content}]}
+        if model != MODELS[0]:
+            payload["reasoning_effort"] = "minimal"
     async with resources.slot("llm", 3):
-        summary = await chat_completion(payload, max_tokens=800, include_error_detail=False)
-    return summary[:SUMMARY_CHARS]
+        # Подготовка MP4 и ожидание общего лимита LLM тоже могут занять время.
+        if not available() or version != _revision(_selection()[1]):
+            raise core.PermanentGeneration(CHANGED)
+        if model == openai_direct.ASTRA:
+            return (await openai_direct.summarize_video(Path(path), PROMPT))[:SUMMARY_CHARS]
+        return (await chat_completion(payload, max_tokens=800, include_error_detail=False))[:SUMMARY_CHARS]
 
 
 def _inline_video(path: Path) -> str:

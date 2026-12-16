@@ -2,6 +2,7 @@
 import asyncio
 import json
 import time
+from contextlib import AsyncExitStack
 from pathlib import Path
 
 import httpx
@@ -283,14 +284,19 @@ def test_max_card_back_summary_rewrite_and_duplicate_callback(mx, dual, mp4, llm
     run(scenario())
 
 
-def test_mode_switch_while_waiting_for_video_slot(mx, dual, mp4, llm):
+@pytest.mark.parametrize(("queue", "limit"), [("video_analysis", 1), ("llm", 3)])
+def test_mode_switch_while_waiting_for_video_slot(mx, dual, mp4, llm, tmp_path, queue, limit):
     pick(mx, "auto")
     _, rows = run(core.on_menu(mx, "5", "m:video_mode"))
     economy = next(p for row in rows for _, p in row if p.endswith(":economy"))
+    path = tmp_path / "queued.mp4"
+    path.write_bytes(mp4)
 
     async def scenario():
-        async with resources.slot("video_analysis", 1):
-            task = asyncio.create_task(video_analysis.prepare([{"type": "video", "path": "queued.mp4"}], "waiting"))
+        async with AsyncExitStack() as stack:
+            for _ in range(limit):
+                await stack.enter_async_context(resources.slot(queue, limit))
+            task = asyncio.create_task(video_analysis.prepare([{"type": "video", "path": str(path)}], "waiting"))
             await asyncio.sleep(0)
             assert not task.done()
             await core.on_menu(mx, "5", economy)
