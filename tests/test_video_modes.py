@@ -188,7 +188,8 @@ def test_global_modes_live_max_navigation(runtime, dual, monkeypatch):
     run(scenario())
 
 
-def test_captionless_video_through_max_queue_and_retry(adapter, dual, mp4, llm, monkeypatch):
+@pytest.mark.parametrize("next_mode", ["auto", "manual", "economy"])
+def test_captionless_video_through_max_queue_and_retry(adapter, dual, mp4, llm, monkeypatch, next_mode):
     async def download(att, limit, kind):
         adapter.downloads.append(kind)
         return mp4
@@ -211,13 +212,42 @@ def test_captionless_video_through_max_queue_and_retry(adapter, dual, mp4, llm, 
     llm.reply = RuntimeError("Сбой текста")
     assert run(worker.process_once(start)) and inbox(key)["state"] == "pending"
     assert len(dual) == 3 and not adapter.approvals
+    if next_mode != "auto":
+        pick(adapter, next_mode)
     llm.reply = "Пост"
     assert run(worker.process_once(start + 31)) and inbox(key)["state"] == "done"
     assert len(dual) == 3 and len(adapter.approvals) == 1 and adapter.downloads == ["video"]
     assert not max_queue.cache_dir(key).exists()
-    assert "Проверили насос." in llm.calls[-1]["text"]
+    assert len(llm.calls) == 2
+    assert ("Проверили насос." in llm.calls[-1]["text"]) == (next_mode != "economy")
+    assert "Проверили насос." in core.get(adapter.approvals[0])["video_analysis"]
     max_queue.enqueue(incoming)
     assert not run(worker.process_once(start + 65))
+
+
+@pytest.mark.parametrize("initial", ["auto", "manual"])
+def test_retry_after_download_failure_keeps_admission_without_new_video_charge(adapter, dual, mp4, llm, monkeypatch, initial):
+    async def download(att, limit, kind):
+        adapter.downloads.append(kind)
+        if len(adapter.downloads) == 1:
+            raise OSError("Скачивание прервалось")
+        return mp4
+
+    monkeypatch.setattr(adapter, "_download", download)
+    incoming = event()
+    body = incoming["message"]["body"]
+    body["attachments"] = [{"type": "video"}]
+    if initial == "auto":
+        pick(adapter, "auto")
+        body.pop("text")
+    worker = max_queue.Worker(adapter)
+    key = max_queue.enqueue(incoming)
+    start = time.time()
+    assert run(worker.process_once(start)) and inbox(key)["state"] == "pending"
+    pick(adapter, "manual" if initial == "auto" else "auto")
+    assert run(worker.process_once(start + 31)) and inbox(key)["state"] == "done"
+    assert len(adapter.approvals) == 1 and not dual and len(llm.calls) == 1
+    assert not max_queue.cache_dir(key).exists()
 
 
 def test_removing_key_or_disabling_vision_stops_auto(mx, dual, mp4, llm, monkeypatch):

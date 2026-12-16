@@ -231,6 +231,18 @@ def _checkpoint(path, entry):
         temp.replace(path)
 
 
+def accept_video(caption_ok, source_key):
+    """Фиксируем приём до скачивания. Повтор очереди не должен заново требовать подпись."""
+    receipt = max_queue.cache_dir(source_key) / "video-mode.json" if source_key else None
+    if receipt and receipt.exists():
+        return True
+    automatic = mode() == "auto"
+    if not caption_ok and not automatic:
+        return False
+    _checkpoint(receipt, {"version": _revision(_selection()[1]) if automatic else ""})
+    return True
+
+
 async def prepare(items: list[dict], source_key: str | None) -> tuple[str, str]:
     """Номер вложения стабилен при повторе очереди, путь подготовленного MP4 каждый раз новый."""
     videos = _videos(items)
@@ -239,6 +251,11 @@ async def prepare(items: list[dict], source_key: str | None) -> tuple[str, str]:
     analyses = {}
     index, revision = _selection()
     version = _revision(revision)
+    if source_key:
+        receipt = max_queue.cache_dir(source_key) / "video-mode.json"
+        if receipt.exists():
+            # Включение авторазбора не даёт разрешение на отправку материалов из старой очереди.
+            version = json.loads(receipt.read_text(encoding="utf-8"))["version"]
     for number, path in videos.items():
         cache = max_queue.cache_dir(source_key) / f"video-{number}.json" if source_key else None
         if cache and cache.exists():
