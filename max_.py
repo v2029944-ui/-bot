@@ -392,7 +392,7 @@ class Max(core.Adapter):
                     if replacement is not None:
                         source_rows += [[b for b in row if spaces.payload(b).startswith("d:source:")]
                                         for row in payload["buttons"]]
-                        shortcut_rows += [[b for b in row if spaces.payload(b) in ("m:admin", "w:0:m:pending:all")]
+                        shortcut_rows += [[b for b in row if spaces.payload(b) in ("m:admin", "m:pending:all")]
                                           for row in payload["buttons"]]
                         continue
                     if remove_payload is not None:

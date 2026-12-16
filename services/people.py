@@ -1,4 +1,5 @@
 """Роли, заявки и участники."""
+import json
 import secrets
 import time
 
@@ -115,8 +116,22 @@ def role_of(adapter: core.Adapter, uid) -> str | None:
     return None
 
 
+def _invalidate_people_confirmations(platform: str, uid: str):
+    # При быстром повторном добавлении роль и время создания могут совпасть.
+    # Отзываем подтверждения участника и о нём в той же транзакции.
+    rows = core.db.execute("SELECT uid,value FROM dialog_state WHERE kind='people_confirmation' AND platform=?",
+                           (platform,)).fetchall()
+    for row in rows:
+        # Оба вида кнопок заканчиваются на :<uid>:<одноразовый код>.
+        parts = json.loads(row["value"])["payload"].rsplit(":", 2)
+        if row["uid"] == uid or (len(parts) == 3 and parts[1] == uid):
+            core.db.execute("DELETE FROM dialog_state WHERE kind='people_confirmation' AND platform=? AND uid=?",
+                            (platform, row["uid"]))
+
+
 def _add_person(adapter: core.Adapter, uid: str, name: str, role: str):
     role = "member" if role in ("emp", "apr") else role
+    _invalidate_people_confirmations(adapter.name, str(uid))
     core.db.execute("INSERT OR REPLACE INTO people(platform,uid,name,role,created) VALUES(?,?,?,?,?)",
                (adapter.name, str(uid), name, role, time.time()))
     core.db.execute("DELETE FROM requests WHERE platform=? AND uid=?", (adapter.name, str(uid)))
@@ -125,6 +140,7 @@ def _add_person(adapter: core.Adapter, uid: str, name: str, role: str):
 
 
 def _remove_person(adapter: core.Adapter, uid: str, name: str):
+    _invalidate_people_confirmations(adapter.name, str(uid))
     core.db.execute("DELETE FROM people WHERE platform=? AND uid=?", (adapter.name, str(uid)))
     core.db.execute("INSERT OR REPLACE INTO requests(platform,uid,name,username,status,created) VALUES(?,?,?,?,?,?)",
                (adapter.name, str(uid), name, None, "rejected", time.time()))  # чтобы не вернулся заявкой сам

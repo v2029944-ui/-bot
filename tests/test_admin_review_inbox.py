@@ -143,6 +143,32 @@ def test_global_callbacks_open_matching_drafts_without_switching_inbox_route(run
     assert second.name in api.of("POST")[-1][3]["text"]
 
 
+@pytest.mark.parametrize("uid", [1, 11])
+def test_team_card_keeps_global_inbox_shortcut_only_for_global_admin(runtime, monkeypatch, uid):
+    ad, _ = runtime
+    team = spaces.get(create(ad)["id"])
+    draft(team.db, 1, "Черновик команды", 1)
+    api = ReviewApi()
+    connect(monkeypatch, api, [ad, team.memory["ADAPTERS"]["max"]])
+    prefix = f"w:{team.id}:d:"
+    inbox = "w:0:m:pending:all"
+
+    async def scenario():
+        await ad.handle(callback(uid, prefix + "show:1:1"))
+        mid = f"m{api.n}"
+        for step, action in enumerate(("change", "length", "change", "back")):
+            payload = f"{prefix}{action}:1:1"
+            assert payload in [b["payload"] for b in buttons(api.messages[mid])]
+            event = callback(uid, payload, mid)
+            event["callback"]["callback_id"] = f"edit-{step}"
+            await ad.handle(event)
+            assert [b["payload"] for b in buttons(api.messages[mid])].count(inbox) == int(uid == 1)
+        if uid == 1:
+            await ad.handle(callback(uid, inbox, mid))
+            assert "На проверке во всех пространствах" in api.of("POST")[-1][3]["text"]
+    run(scenario())
+
+
 @pytest.mark.parametrize("global_view", [False, True])
 def test_inbox_opens_each_draft_once_until_the_list_is_reopened(runtime, monkeypatch, global_view):
     import asyncio
