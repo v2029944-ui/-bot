@@ -1,5 +1,6 @@
 """Меню, правила и текстовые диалоги."""
 
+import json
 from datetime import datetime
 from heapq import merge
 from itertools import islice
@@ -15,11 +16,11 @@ import post_footer
 import spaces
 from services import monitoring, review, review_media, video_analysis
 
+SERVICE_ACTIONS = {"service", "video_model", "video_model_set", *video_analysis.MODE_ACTIONS}
 MANAGEMENT_ACTIONS = {
-    "admin", "menu", "status", "check_llm", "inbox", "inretry", "upd", "updgo", "service", "channels",
+    "admin", "menu", "status", "check_llm", "inbox", "inretry", "upd", "updgo", "channels",
     "spaces", "space_add", "space", "space_fields", "space_edit", "space_save", "space_check",
-    "spaces_archive", "space_archive", "space_restore", "space_apply", "video_model", "video_model_set",
-    *video_analysis.MODE_ACTIONS,
+    "spaces_archive", "space_archive", "space_restore", "space_apply", *SERVICE_ACTIONS,
 }
 COMMON_RULE_ACTIONS = {"common_rules", "common_rules_set", "common_rule_set", "common_add", "common_del",
                        "common_prompt", "common_prompt_edit", "common_prompt_set"}
@@ -51,8 +52,6 @@ def input_snapshot(adapter, uid):
 def input_rows(adapter, uid, renew=True):
     if not core.is_admin(adapter, uid):
         return None
-    import json
-    import secrets
     snapshot = input_snapshot(adapter, uid)
     if not snapshot:
         return None
@@ -63,12 +62,12 @@ def input_rows(adapter, uid, renew=True):
     if not renew and saved and saved["snapshot"] == serialized:
         nonce = saved["nonce"]
     else:
-        nonce = secrets.token_urlsafe(12)
+        nonce = token_urlsafe(12)
         pending[key] = {"nonce": nonce, "snapshot": serialized}
     return [[("↩️ Отмена", f"m:cancel:{nonce}")]]
 
 
-def clear_input(adapter, uid):
+def clear_input(adapter, uid, *, include_root=False):
     key = (adapter.name, str(uid))
     dialog_state.PendingMap(core.db, "input_cancel").pop(key, None)
     for name in ("WAITING", "WAITING_EDIT", "WAITING_REJECT", "WAITING_MEDIA"):
@@ -76,16 +75,16 @@ def clear_input(adapter, uid):
     core.WAITING_RULE.discard(key)
     post_footer.WAITING.pop(key, None)
     spaces.WAITING_MEMBER.discard((spaces.active_id(), str(uid)))
-    if spaces.INSTALLED and not spaces.active_id():
+    if include_root or (spaces.INSTALLED and not spaces.active_id()):
         spaces.WAITING_CREATE.discard(str(uid))
-        spaces.settings_state().pop(key, None)
+        if spaces.INSTALLED:
+            spaces.settings_state().pop(key, None)
 
 
 def cancel_input(adapter, uid, payload):
     if not core.is_admin(adapter, uid):
         clear_input(adapter, uid)
         return core.SUBMISSION_HELP, None
-    import json
     key = (adapter.name, str(uid))
     saved = dialog_state.PendingMap(core.db, "input_cancel").get(key)
     state = input_snapshot(adapter, uid)
@@ -263,15 +262,7 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
         return await spaces.lifecycle_menu(adapter, uid, payload, parts)
     if not models:
         comparison.picker_state().pop((adapter.name, uid), None)
-    dialog_state.PendingMap(core.db, "input_cancel").pop((adapter.name, uid), None)
-    for waiting in (core.WAITING, core.WAITING_EDIT, core.WAITING_REJECT, core.WAITING_MEDIA):
-        waiting.pop((adapter.name, uid), None)
-    core.WAITING_RULE.discard((adapter.name, uid))
-    post_footer.WAITING.pop((adapter.name, uid), None)
-    if spaces.INSTALLED:
-        spaces.settings_state().pop((adapter.name, uid), None)
-    spaces.WAITING_CREATE.discard(uid)
-    spaces.WAITING_MEMBER.discard((spaces.active_id(), uid))
+    clear_input(adapter, uid, include_root=True)
     confirmation = dialog_state.PendingMap(core.db, "people_confirmation")
     key = (adapter.name, uid)
     if len(parts) > 1 and parts[1] in ("proleok", "pdelok"):
@@ -287,23 +278,8 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
         parts = parts[:-1]
     else:
         confirmation.pop(key, None)
-    if act == "service":
-        if not core.is_admin(adapter, uid):
-            return core.SUBMISSION_HELP, None
-        rows = [[("📊 Статус", "m:status"), ("📥 Очередь материалов", "m:inbox")]]
-        if core.is_global_admin(adapter, uid):
-            rows += [[("🤖 Модели генерации", "m:compare"), ("🎬 Модель разбора видео", "m:video_model")],
-                     [("🎛 Режим разбора видео", "m:video_mode")],
-                     [("Проверить каналы", "m:channels")],
-                     [("🔄 Обновить", "m:upd")]]
-            return "Обслуживание\n\n" + video_analysis.status(), rows
-        return "Обслуживание", rows
-    if act in ("video_model", "video_model_set") or act in video_analysis.MODE_ACTIONS:
-        if adapter.name != "max" or not core.is_global_admin(adapter, uid):
-            return "⛔ Настройки разбора видео меняет главный администратор.", None
-        if act in video_analysis.MODE_ACTIONS:
-            return video_analysis.mode_menu(parts, uid)
-        return video_analysis.model_menu(parts)
+    if act in SERVICE_ACTIONS:
+        return _service_menu(adapter, uid, parts)
     if act == "channels":
         return await spaces.channels_menu(adapter, uid, parts)
     if act in ("post_settings", "rules", "rules_set", "rule_set", "del", "add") and not core.is_admin(adapter, uid):
@@ -334,42 +310,12 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
     if act in ("upd", "updgo") and not core.is_global_admin(adapter, uid):
         return "⛔ Обновление запускает только администратор из MAX_ADMINS (главный).", None
     if models:
-        if act == "compare_refresh":
-            return await comparison.menu(refresh=True, adapter=adapter, uid=uid)
-        if act == "compare_toggle" or (act == "compare_set" and spaces.INSTALLED):
-            text, rows = await comparison.menu(adapter=adapter, uid=uid)
-            return "Эта кнопка устарела. Используйте новую кнопку ниже.\n\n" + text, rows
-        if act == "compare_set":
-            if len(parts) != 3 or parts[2] not in ("0", "1"):
-                return "Неизвестное состояние сравнения.", None
-            return await comparison.menu(enabled=parts[2] == "1", adapter=adapter, uid=uid)
-        return await comparison.menu(adapter=adapter, uid=uid, action=payload)
+        return await _model_menu(adapter, uid, parts, payload)
     if act.startswith("footer"):
-        if not core.is_admin(adapter, uid):
-            return "⛔ Настройка доступна только администратору.", None
-        field = act.removeprefix("footer_")
-        if act == "footer_toggle":
-            text, rows = post_footer.view()
-            return "Эта кнопка устарела. Используйте новую кнопку ниже.\n\n" + text, rows
-        if act == "footer_set":
-            if len(parts) != 3 or parts[2] not in ("0", "1"):
-                return "Неизвестное состояние ссылки.", None
-            c = post_footer.config()
-            enabled = parts[2] == "1"
-            if enabled and not (c["max"] or c["tg"]):
-                return "Сначала задайте хотя бы один адрес.", post_footer.view()[1]
-            c["enabled"] = enabled
-            post_footer.save(c)
-        elif field in ("text", "max", "tg", "marker"):
-            post_footer.WAITING[(adapter.name, uid)] = field
-            if field == "marker":
-                return "Пришлите маркер без пробелов (до 32 знаков), например {bot}.", input_rows(adapter, uid)
-            return ("Пришлите текст ссылки (до 80 знаков). " if field == "text" else
-                    "Пришлите HTTPS-адрес бота или «-», чтобы убрать ссылку для этого канала."), input_rows(adapter, uid)
-        return post_footer.view()
-    if act in ("admin", "menu") and spaces.INSTALLED and core.is_global_admin(adapter, uid):
-        return "Управление ботом", core.menu_for(adapter, uid)
+        return _footer_menu(adapter, uid, parts)
     if act in ("admin", "menu"):
+        if spaces.INSTALLED and core.is_global_admin(adapter, uid):
+            return "Управление ботом", core.menu_for(adapter, uid)
         if not core.is_admin(adapter, uid):
             return core.SUBMISSION_HELP, None
         return "Меню администратора:", core.menu_for(adapter, uid)
@@ -379,50 +325,14 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
         page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() and len(parts[2]) < 8 else 0
         return core.pending_view(adapter, page, uid)
     if act in ("inbox", "inretry"):
-        if not core.is_admin(adapter, uid):
-            return "⛔ Очередь доступна только администратору.", None
-        import max_queue
-        if act == "inretry" and len(parts) == 3:
-            queue = spaces.queue_db()
-            if spaces.active_id() or not core.is_global_admin(adapter, uid):
-                queue.execute("UPDATE max_inbox SET state='pending',attempts=0,next_try=0 WHERE event_key=? AND state='failed' AND space_id=?", (parts[2], spaces.active_id()))
-            else:
-                queue.execute("UPDATE max_inbox SET state='pending',attempts=0,next_try=0 WHERE event_key=? AND state='failed'", (parts[2],))
-            queue.commit()
-        return max_queue.view(all_spaces=core.is_global_admin(adapter, uid))
+        return _inbox_menu(adapter, uid, parts)
     if act == "rules":
         page = int(parts[2]) if len(parts) == 3 and parts[2].isdigit() and len(parts[2]) < 8 else 0
         return rules_view(page, common=common)
     if common and act in ("prompt", "prompt_edit", "prompt_set"):
-        if act == "prompt":
-            return common_prompt_view()
-        number_parts = parts[2:]
-        if (len(number_parts) != (1 if act == "prompt_edit" else 2)
-                or not all(p.isascii() and p.isdecimal() and len(p) <= 18 for p in number_parts)):
-            return common_prompt_view()
-        prompt_revision = int(parts[-1])
-        if act == "prompt_set" and parts[2] in ("0", "1"):
-            result = editor_rules.save_common_prompt(prompt_revision, enabled=parts[2] == "1")
-            message, rows = common_prompt_view()
-            return f"{result}\n\n{message}", rows
-        if act == "prompt_edit" and prompt_revision == editor_rules.common_prompt()[2]:
-            spaces.select_for_user(uid, 0)
-            core.WAITING_RULE.add(key, {"prompt_revision": prompt_revision})
-            return f"Пришлите новый промпт одним сообщением, до {editor_rules.PROMPT_CHARS} знаков.", input_rows(adapter, uid)
-        message, rows = common_prompt_view()
-        return "Промпт уже изменился. Используйте актуальные кнопки.\n\n" + message, rows
+        return _prompt_menu(adapter, uid, act, parts[2:])
     if act in ("rules_set", "rule_set"):
-        expected = 6 if act == "rule_set" else 5
-        number_parts = parts[2:]
-        if len(parts) != expected or not all(p.isascii() and p.isdecimal() and len(p) <= 18 for p in number_parts):
-            return "Настройка правила не найдена.", None
-        state, rule_revision, page = map(int, parts[-3:])
-        if state not in (0, 1):
-            return "Настройка правила не найдена.", None
-        result = (editor_rules.set_rule(int(parts[2]), bool(state), rule_revision, common) if act == "rule_set"
-                  else editor_rules.set_mode(bool(state), rule_revision, common))
-        text, rows = rules_view(page, common=common)
-        return f"{result}\n\n{text}", rows
+        return _set_rule(act, parts, common)
     if act == "del" and len(parts) > 2 and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 18:
         table = editor_rules.table(common)
         def remove():
@@ -438,12 +348,120 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
             return "⛔ Людей добавляет только администратор.", None
         return await core.people_menu(adapter, act, parts, uid)
     if act == "add":
-        core.WAITING.pop((adapter.name, uid), None)
-        core.WAITING_EDIT.pop((adapter.name, uid), None)
         core.WAITING_RULE.add((adapter.name, uid), "common" if common else True)
         prompt = "Напишите общее правило для всех пространств." if common else "Напишите текст нового правила одним сообщением."
         return "✏️ " + prompt, input_rows(adapter, uid)
     return "Выберите действие:", core.menu_for(adapter, uid)
+
+
+def _service_menu(adapter, uid, parts):
+    act = parts[1]
+    if act == "service":
+        if not core.is_admin(adapter, uid):
+            return core.SUBMISSION_HELP, None
+        rows = [[("📊 Статус", "m:status"), ("📥 Очередь материалов", "m:inbox")]]
+        if core.is_global_admin(adapter, uid):
+            rows += [[("🤖 Модели генерации", "m:compare"), ("🎬 Модель разбора видео", "m:video_model")],
+                     [("🎛 Режим разбора видео", "m:video_mode")],
+                     [("Проверить каналы", "m:channels")],
+                     [("🔄 Обновить", "m:upd")]]
+            return "Обслуживание\n\n" + video_analysis.status(), rows
+        return "Обслуживание", rows
+    if adapter.name != "max" or not core.is_global_admin(adapter, uid):
+        return "⛔ Настройки разбора видео меняет главный администратор.", None
+    if act in video_analysis.MODE_ACTIONS:
+        return video_analysis.mode_menu(parts, uid)
+    return video_analysis.model_menu(parts)
+
+
+async def _model_menu(adapter, uid, parts, payload):
+    act = parts[1]
+    if act == "compare_refresh":
+        return await comparison.menu(refresh=True, adapter=adapter, uid=uid)
+    if act == "compare_toggle" or (act == "compare_set" and spaces.INSTALLED):
+        text, rows = await comparison.menu(adapter=adapter, uid=uid)
+        return "Эта кнопка устарела. Используйте новую кнопку ниже.\n\n" + text, rows
+    if act == "compare_set":
+        if len(parts) != 3 or parts[2] not in ("0", "1"):
+            return "Неизвестное состояние сравнения.", None
+        return await comparison.menu(enabled=parts[2] == "1", adapter=adapter, uid=uid)
+    return await comparison.menu(adapter=adapter, uid=uid, action=payload)
+
+
+def _footer_menu(adapter, uid, parts):
+    act = parts[1]
+    if not core.is_admin(adapter, uid):
+        return "⛔ Настройка доступна только администратору.", None
+    field = act.removeprefix("footer_")
+    if act == "footer_toggle":
+        text, rows = post_footer.view()
+        return "Эта кнопка устарела. Используйте новую кнопку ниже.\n\n" + text, rows
+    if act == "footer_set":
+        if len(parts) != 3 or parts[2] not in ("0", "1"):
+            return "Неизвестное состояние ссылки.", None
+        c = post_footer.config()
+        enabled = parts[2] == "1"
+        if enabled and not (c["max"] or c["tg"]):
+            return "Сначала задайте хотя бы один адрес.", post_footer.view()[1]
+        c["enabled"] = enabled
+        post_footer.save(c)
+    elif field in ("text", "max", "tg", "marker"):
+        post_footer.WAITING[(adapter.name, uid)] = field
+        if field == "marker":
+            return "Пришлите маркер без пробелов (до 32 знаков), например {bot}.", input_rows(adapter, uid)
+        return ("Пришлите текст ссылки (до 80 знаков). " if field == "text" else
+                "Пришлите HTTPS-адрес бота или «-», чтобы убрать ссылку для этого канала."), input_rows(adapter, uid)
+    return post_footer.view()
+
+
+def _inbox_menu(adapter, uid, parts):
+    if not core.is_admin(adapter, uid):
+        return "⛔ Очередь доступна только администратору.", None
+    import max_queue
+    if parts[1] == "inretry" and len(parts) == 3:
+        queue = spaces.queue_db()
+        sql = "UPDATE max_inbox SET state='pending',attempts=0,next_try=0 WHERE event_key=? AND state='failed'"
+        params = [parts[2]]
+        if spaces.active_id() or not core.is_global_admin(adapter, uid):
+            sql += " AND space_id=?"
+            params.append(spaces.active_id())
+        queue.execute(sql, params)
+        queue.commit()
+    return max_queue.view(all_spaces=core.is_global_admin(adapter, uid))
+
+
+def _valid_numbers(parts, count):
+    return len(parts) == count and all(p.isascii() and p.isdecimal() and len(p) <= 18 for p in parts)
+
+
+def _prompt_menu(adapter, uid, act, number_parts):
+    if act == "prompt":
+        return common_prompt_view()
+    if not _valid_numbers(number_parts, 1 if act == "prompt_edit" else 2):
+        return common_prompt_view()
+    prompt_revision = int(number_parts[-1])
+    if act == "prompt_set" and number_parts[0] in ("0", "1"):
+        result = editor_rules.save_common_prompt(prompt_revision, enabled=number_parts[0] == "1")
+        message, rows = common_prompt_view()
+        return f"{result}\n\n{message}", rows
+    if act == "prompt_edit" and prompt_revision == editor_rules.common_prompt()[2]:
+        spaces.select_for_user(uid, 0)
+        core.WAITING_RULE.add((adapter.name, uid), {"prompt_revision": prompt_revision})
+        return f"Пришлите новый промпт одним сообщением, до {editor_rules.PROMPT_CHARS} знаков.", input_rows(adapter, uid)
+    message, rows = common_prompt_view()
+    return "Промпт уже изменился. Используйте актуальные кнопки.\n\n" + message, rows
+
+
+def _set_rule(act, parts, common):
+    if not _valid_numbers(parts[2:], 4 if act == "rule_set" else 3):
+        return "Настройка правила не найдена.", None
+    state, rule_revision, page = map(int, parts[-3:])
+    if state not in (0, 1):
+        return "Настройка правила не найдена.", None
+    result = (editor_rules.set_rule(int(parts[2]), bool(state), rule_revision, common) if act == "rule_set"
+              else editor_rules.set_mode(bool(state), rule_revision, common))
+    text, rows = rules_view(page, common=common)
+    return f"{result}\n\n{text}", rows
 
 
 async def status_view(adapter, uid, *, workspace=False):
@@ -767,6 +785,4 @@ async def on_text(adapter: core.Adapter, user_id, text: str) -> bool:
         if key in core.WAITING:
             await adapter.notify(uid, "✏️ Жду комментарий к посту.")
         return True
-    if await core.on_comment(adapter, uid, t):
-        return True
-    return False
+    return await core.on_comment(adapter, uid, t)

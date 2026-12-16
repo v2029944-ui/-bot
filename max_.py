@@ -892,7 +892,7 @@ class Max(core.Adapter):
             await self._send_approval(approver, did, photo, post, silent, video, media, resume)
 
     async def _send_approval(self, approver, did, photo, post, silent, video, media, resume):
-        expected_attempt = None
+        expected_attempt: int | None = None
 
         def require_access():
             current = core.get(did)

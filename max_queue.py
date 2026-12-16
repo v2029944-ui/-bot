@@ -124,7 +124,7 @@ class Worker:
                     db = spaces.queue_db()
                     try:
                         max_actions.stage_material_failure(
-                            self.adapter, row["event_key"], "", "", sid, row["created"], row["attempts"], reason,
+                            row["event_key"], "", "", sid, row["created"], row["attempts"], reason,
                             staff_text=(f"⚠️ Материал {row['event_key'][:8]} помещён в карантин: "
                                         "повреждены сохранённые данные. Требуется административный разбор."),
                             staff_kind=staff_kind, staff_uids=staff_uids, now=now, db=db)
@@ -148,7 +148,7 @@ class Worker:
                 db = spaces.queue_db()
                 try:
                     max_actions.stage_material_failure(
-                        self.adapter, row["event_key"], uid, mid, sid, row["created"], row["attempts"], reason,
+                        row["event_key"], uid, mid, sid, row["created"], row["attempts"], reason,
                         user_text=("⚠️ Материал не удалось обработать за 7 дней. Отправьте его заново." if uid else None),
                         staff_text=(f"⚠️ Истёк срок обработки материала {row['event_key'][:8]}"
                                     f"{f' пользователя {uid}' if uid else ''}. "
@@ -192,7 +192,7 @@ class Worker:
                 db = spaces.queue_db()
                 try:
                     max_actions.stage_material_failure(
-                        self.adapter, key, "", "", sid, row["created"], attempt, reason,
+                        key, "", "", sid, row["created"], attempt, reason,
                         staff_text=(f"⚠️ Материал {key[:8]} помещён в карантин: "
                                     "повреждены сохранённые данные. Требуется административный разбор."),
                         staff_kind=staff_kind, staff_uids=staff_uids, now=now, db=db)

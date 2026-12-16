@@ -160,7 +160,7 @@ def _who(name, username, uid) -> str:
     return f"{name or 'Без имени'}" + (f" (@{username})" if username else "") + f", id {uid}"
 
 
-def _request_rows(uid: str, short: str = "") -> list:
+def _request_rows(uid: str) -> list:
     return [[("✅ Добавить участника", f"m:acc:member:{uid}")],
             [("🚫 Отклонить", f"m:acc:no:{uid}")]]
 

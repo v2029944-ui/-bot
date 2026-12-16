@@ -1,4 +1,7 @@
+import json
+
 import httpx
+import pytest
 from conftest import run
 from test_admin_menu_button import Api, make
 
@@ -190,44 +193,40 @@ def test_stale_scan_respects_cleanup_backoff(monkeypatch):
     run(scenario())
 
 
+async def fail_second_option(ad, api, monkeypatch, png):
+    core.ADAPTERS["max"] = ad
+    ad.allowed = {"9"}
+
+    async def upload(path):
+        return "photo-token"
+
+    monkeypatch.setattr(ad, "_upload_image", upload)
+    did = await core.submit(ad, "9", "Author", "Description", png)
+    first_mid = f"m{api.n}"
+    options = [{"model": "one", "post": "Option one"}, {"model": "two", "post": "Option two"}]
+    core._set(did, attempts=2, candidates=json.dumps(options), post="Option one")
+    original_send = ad._send
+    calls = 0
+
+    async def flaky_send(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("second option failed")
+        return await original_send(*args, **kwargs)
+
+    with monkeypatch.context() as attempt:
+        attempt.setattr(ad, "_send", flaky_send)
+        with pytest.raises(RuntimeError, match="second option failed"):
+            await ad.send_for_approval("1", did, core.get(did)["photo"], core.get(did)["post"], resume=True)
+    return did, first_mid
+
+
 def test_partial_comparison_delivery_does_not_retire_previous_version(monkeypatch, png, llm):
     async def scenario():
         api = Api()
         ad = make(api)
-        core.ADAPTERS["max"] = ad
-        ad.allowed = {"9"}
-
-        async def upload(path):
-            return "photo-token"
-
-        monkeypatch.setattr(ad, "_upload_image", upload)
-        did = await core.submit(ad, "9", "Author", "Description", png)
-        first_mid = f"m{api.n}"
-
-        options = [
-            {"model": "one", "post": "Option one"},
-            {"model": "two", "post": "Option two"},
-        ]
-        core._set(did, attempts=2, candidates=__import__("json").dumps(options), post="Option one")
-
-        original_send = ad._send
-        calls = 0
-
-        async def flaky_send(*args, **kwargs):
-            nonlocal calls
-            calls += 1
-            if calls == 2:
-                raise RuntimeError("second option failed")
-            return await original_send(*args, **kwargs)
-
-        monkeypatch.setattr(ad, "_send", flaky_send)
-        try:
-            await ad.send_for_approval("1", did, core.get(did)["photo"], core.get(did)["post"], resume=True)
-        except RuntimeError as exc:
-            assert "second option failed" in str(exc)
-        else:
-            raise AssertionError("comparison delivery must fail")
-
+        _, first_mid = await fail_second_option(ad, api, monkeypatch, png)
         assert core.db.execute(
             "SELECT 1 FROM max_draft_recipient WHERE mid=? AND uid='1'", (first_mid,)).fetchone()
         assert not core.db.execute(
@@ -241,42 +240,13 @@ def test_comparison_retry_sends_only_missing_option(monkeypatch, png, llm):
     async def scenario():
         api = Api()
         ad = make(api)
-        core.ADAPTERS["max"] = ad
-        ad.allowed = {"9"}
-
-        async def upload(path):
-            return "photo-token"
-
-        monkeypatch.setattr(ad, "_upload_image", upload)
-        did = await core.submit(ad, "9", "Author", "Description", png)
-        options = [
-            {"model": "one", "post": "Option one"},
-            {"model": "two", "post": "Option two"},
-        ]
-        core._set(did, attempts=2, candidates=__import__("json").dumps(options), post="Option one")
-
-        original_send = ad._send
-        calls = 0
-
-        async def flaky_send(*args, **kwargs):
-            nonlocal calls
-            calls += 1
-            if calls == 2:
-                raise RuntimeError("second option failed")
-            return await original_send(*args, **kwargs)
-
-        monkeypatch.setattr(ad, "_send", flaky_send)
-        try:
-            await ad.send_for_approval("1", did, core.get(did)["photo"], core.get(did)["post"], resume=True)
-        except RuntimeError:
-            pass
+        did, _ = await fail_second_option(ad, api, monkeypatch, png)
         saved = core.db.execute(
             "SELECT slot,mid FROM max_approval_delivery WHERE did=? AND attempt=2 AND uid='1' ORDER BY slot",
             (did,)).fetchall()
         assert len(saved) == 1 and saved[0]["slot"] == 0
         first_option_mid = saved[0]["mid"]
 
-        monkeypatch.setattr(ad, "_send", original_send)
         before = len(api.of("POST"))
         await ad.send_for_approval("1", did, core.get(did)["photo"], core.get(did)["post"], resume=True)
         assert len(api.of("POST")) == before + 1
@@ -410,7 +380,7 @@ def test_resume_does_not_resend_when_saved_message_check_is_uncertain(monkeypatc
         await ad.http.aclose()
         ad.http = httpx.AsyncClient(base_url=max_.API, transport=httpx.MockTransport(handler))
         d = core.get(did)
-        with __import__("pytest").raises(httpx.HTTPStatusError):
+        with pytest.raises(httpx.HTTPStatusError):
             await ad.send_for_approval("1", did, d["photo"], d["post"], resume=True)
         assert len(api.of("POST")) == before
         assert core.db.execute("""SELECT 1 FROM max_approval_delivery
