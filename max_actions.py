@@ -61,6 +61,9 @@ def enqueue(update):
     identity = f"message:{uid}:{mid}" if update.get("update_type") == "message_created" and mid else payload
     _, screen_key = screen_action(uid, callback.get("payload"), mid)
     key = screen_key or callback.get("callback_id") or hashlib.sha256(identity.encode()).hexdigest()
+    if update.get("_material_to_inbox"):
+        import max_queue
+        payload = json.dumps({**update, "_video_consent": max_queue.video_consent(message)}, ensure_ascii=False, sort_keys=True)
     core.db.execute("INSERT OR IGNORE INTO max_actions(event_key,uid,payload,created) VALUES(?,?,?,?)", (key, uid, payload, time.time()))
     core.db.commit()
 
@@ -195,6 +198,8 @@ class Worker:
         try:
             update = json.loads(row["payload"])
             update.pop("_material_to_inbox", None)
+            # Старые события без снимка настроек не дают согласия на авторазбор.
+            update.setdefault("_video_consent", "")
             import max_queue
             max_queue.enqueue(update)
         except asyncio.CancelledError:

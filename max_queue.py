@@ -10,6 +10,7 @@ import spaces
 
 log = logging.getLogger("max_queue")
 QUARANTINE_RETENTION_SEC = 30 * 86400
+ERRORS_PER_PAGE = 5
 
 
 def cache_dir(key, space_id=None):
@@ -48,13 +49,23 @@ def is_material(update):
                     for a in (body.get("attachments") or [])))
 
 
+def video_consent(message):
+    from services import video_analysis
+    attachments = (message.get("body") or {}).get("attachments") or []
+    return video_analysis.auto_version() if any(a.get("type") == "video" for a in attachments) else ""
+
+
 def enqueue(update):
     message = dict(update["message"])
     spaces.resolve_legacy_submission(message)
-    payload = json.dumps({**update, "message": message}, ensure_ascii=False, sort_keys=True)
+    event = {**update, "message": message}
+    consent = event.pop("_video_consent", None)
     mid = (message.get("body") or {}).get("mid")
-    identity = f"{(message.get('sender') or {}).get('user_id')}:{mid}" if mid else payload
+    identity = (f"{(message.get('sender') or {}).get('user_id')}:{mid}" if mid
+                else json.dumps(event, ensure_ascii=False, sort_keys=True))
     key = hashlib.sha256(identity.encode()).hexdigest()
+    message["_video_consent"] = video_consent(message) if consent is None else consent
+    payload = json.dumps(event, ensure_ascii=False, sort_keys=True)
     core.db.execute("INSERT OR IGNORE INTO max_inbox(event_key,payload,created,space_id) VALUES(?,?,?,?)",
                     (key, payload, time.time(), message.get("_space", 0)))
     core.db.commit()  # только после этой записи polling может подтвердить marker
@@ -66,7 +77,26 @@ def recover():
     core.db.commit()
 
 
-def view(all_spaces=None):
+def retry(key, version, *, all_spaces):
+    """Каждая кнопка относится к одному сбою. Два администратора не могут повторить его дважды."""
+    queue = spaces.queue_db()
+    sql = """UPDATE max_inbox SET state='pending',attempts=0,next_try=0,retry_version=retry_version+1,
+             generation=CASE WHEN generation='sending' THEN '' ELSE generation END
+             WHERE event_key=? AND state='failed' AND retry_version=?"""
+    params = [key, version]
+    if spaces.active_id() or not all_spaces:
+        sql += " AND space_id=?"
+        params.append(spaces.active_id())
+    try:
+        changed = queue.execute(sql, params).rowcount
+        queue.commit()
+        return bool(changed)
+    except Exception:
+        queue.rollback()
+        raise
+
+
+def view(all_spaces=None, page=0):
     queue = spaces.queue_db()
     limited = bool(spaces.active_id()) or all_spaces is False
     clause = " WHERE space_id=?" if limited else ""
@@ -76,8 +106,14 @@ def view(all_spaces=None):
             f"в работе {counts.get('processing', 0)}, с ошибкой {counts.get('failed', 0)}, "
             f"в карантине {counts.get('quarantined', 0)}.")
     rows = []
+    pages = max(1, (counts.get("failed", 0) + ERRORS_PER_PAGE - 1) // ERRORS_PER_PAGE)
+    page = min(max(0, page), pages - 1)
+    if pages > 1:
+        text += f"\nОшибки · страница {page + 1} из {pages}."
     condition = " AND space_id=?" if args else ""
-    for row in queue.execute("SELECT event_key,error,space_id FROM max_inbox WHERE state='failed'" + condition + " ORDER BY created LIMIT 5", args):
+    query = ("SELECT event_key,error,space_id,retry_version FROM max_inbox WHERE state='failed'" + condition
+             + " ORDER BY created,event_key LIMIT ? OFFSET ?")
+    for row in queue.execute(query, (*args, ERRORS_PER_PAGE, page * ERRORS_PER_PAGE)):
         key = row["event_key"]
         team = ""
         if spaces.INSTALLED and not limited:
@@ -86,7 +122,18 @@ def view(all_spaces=None):
             name = record["name"] if sid and record else spaces.root().name if not sid else f"Команда №{sid}"
             team = " ".join(name.split())[:40] + " · "
         text += f"\n• {team}{key[:8]}: {row['error'][:120]}"
-        rows.append([(f"🔁 Повторить {team}{key[:8]}", f"m:inretry:{key}")])
+        version = row["retry_version"]
+        suffix = f":{version}:{page}" if version or page else ""
+        rows.append([(f"🔁 Повторить {team}{key[:8]}", f"m:inretry:{key}{suffix}")])
+    if rows:
+        text += "\n\nПовтор может быть платным. Если результат неизвестен, сначала проверьте расходы."
+    nav = []
+    if page:
+        nav.append(("← Назад", f"m:inbox:{page - 1}"))
+    if page + 1 < pages:
+        nav.append(("Далее →", f"m:inbox:{page + 1}"))
+    if nav:
+        rows.append(nav)
     return text, rows
 
 
@@ -99,7 +146,7 @@ class Worker:
     async def process_once(self, now=None):
         now = time.time() if now is None else now
         # Карантин хранит повреждённый payload 30 дней для административного разбора.
-        core.db.execute("""UPDATE max_inbox SET payload=''
+        core.db.execute("""UPDATE max_inbox SET payload='',generation=''
                            WHERE state='quarantined' AND payload!='' AND created<?""",
                         (now - QUARANTINE_RETENTION_SEC,))
         core.db.commit()
@@ -129,7 +176,7 @@ class Worker:
                                         "повреждены сохранённые данные. Требуется административный разбор."),
                             staff_kind=staff_kind, staff_uids=staff_uids, now=now, db=db)
                         db.execute(
-                            """UPDATE max_inbox SET state='quarantined',error=?
+                            """UPDATE max_inbox SET state='quarantined',generation='',error=?
                                WHERE event_key=? AND state IN ('pending','failed')""",
                             (reason, row["event_key"]))
                         db.commit()
@@ -155,7 +202,7 @@ class Worker:
                                     "Попросите отправить материал заново."),
                         staff_kind=staff_kind, staff_uids=staff_uids, now=now, db=db)
                     changed = db.execute(
-                        """UPDATE max_inbox SET state='expired',payload='',error=?
+                        """UPDATE max_inbox SET state='expired',payload='',generation='',error=?
                            WHERE event_key=? AND state IN ('pending','failed')""",
                         (reason, row["event_key"])).rowcount
                     db.commit()
@@ -196,7 +243,7 @@ class Worker:
                         staff_text=(f"⚠️ Материал {key[:8]} помещён в карантин: "
                                     "повреждены сохранённые данные. Требуется административный разбор."),
                         staff_kind=staff_kind, staff_uids=staff_uids, now=now, db=db)
-                    db.execute("""UPDATE max_inbox SET state='quarantined',next_try=0,error=?
+                    db.execute("""UPDATE max_inbox SET state='quarantined',generation='',next_try=0,error=?
                                   WHERE event_key=? AND state='processing'""", (reason, key))
                     db.commit()
                 except Exception:
@@ -236,7 +283,7 @@ class Worker:
             if state == "failed":
                 reason = ("⚠️ Результат запроса к нейросети неизвестен; автоматический платный повтор остановлен.\n" if ambiguous else
                           "⚠️ Нейросеть отклонила запрос; автоматические повторы остановлены.\n" if permanent else
-                          "⚠️ Нейросеть оборвала ответ. Автоматические платные повторы остановлены.\n" if incomplete else
+                          "⚠️ Нет готового текста. Автоматические платные повторы остановлены.\n" if incomplete else
                           "⚠️ Материал не обработан после 8 попыток.\n")
                 if spaces.INSTALLED and row["space_id"]:
                     with spaces.enter(spaces.get(row["space_id"])):
@@ -250,7 +297,7 @@ class Worker:
                         await core.alert_staff(self.adapter, reason + text)
         else:
             clear_cache(key, row["space_id"])
-            core.db.execute("UPDATE max_inbox SET state='done',payload='',error='' WHERE event_key=?", (key,))
+            core.db.execute("UPDATE max_inbox SET state='done',payload='',generation='',error='' WHERE event_key=?", (key,))
             core.db.commit()
         return True
 

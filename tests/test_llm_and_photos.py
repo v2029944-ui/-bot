@@ -62,9 +62,10 @@ def test_llm_errors_are_readable(monkeypatch, response, expected):
 
 
 def test_broken_json_is_not_mistaken_for_bad_photo(monkeypatch):
-    mock_http(monkeypatch, [httpx.Response(200, text="<html>proxy error</html>")])
-    with pytest.raises(ValueError) as e:
+    sent = mock_http(monkeypatch, [httpx.Response(200, text="<html>proxy error</html>")])
+    with pytest.raises(core.AmbiguousGeneration) as e:
         run(core._openai("s", "t", None))
+    assert len(sent) == 1 and isinstance(e.value.__cause__, json.JSONDecodeError)
     assert not isinstance(e.value, core.BadImage)  # иначе ошибка сервиса молча спишется на сотрудника
 
 

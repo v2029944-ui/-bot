@@ -42,33 +42,41 @@ class MaxOperationRejected(RuntimeError):
 class _RateGate:
     """Simple sliding-window limiter for documented MAX API request caps."""
 
-    def __init__(self, limit: int, period: float = 1.0):
+    def __init__(self, limit: int, period: float = 1.0, *, shared=None):
         self.limit, self.period = limit, period
         self._times: list[float] = []
-        self._lock = asyncio.Lock()
+        self._shared = shared
+
+    def _delay(self, now):
+        self._times = [t for t in self._times if now - t < self.period]
+        return self.period - (now - self._times[0]) if len(self._times) >= self.limit else 0.0
 
     async def wait(self):
-        async with self._lock:
-            while True:
-                now = time.monotonic()
-                self._times = [t for t in self._times if now - t < self.period]
-                if len(self._times) < self.limit:
-                    self._times.append(now)
-                    return
-                await asyncio.sleep(max(0.001, self.period - (now - self._times[0])))
+        # Registry is local to one event loop. Check and reserve both windows
+        # without yielding, then recheck both after any wait.
+        gates = (self, self._shared) if self._shared else (self,)
+        while True:
+            now = time.monotonic()
+            delay = max(gate._delay(now) for gate in gates)
+            if delay <= 0:
+                for gate in gates:
+                    gate._times.append(now)
+                return
+            await asyncio.sleep(max(0.001, delay))
 
 
 class _RateRegistry:
     def __init__(self):
         self.api = _RateGate(30)
         self.answers: dict[str, _RateGate] = {}
-        self.message_mutation = _RateGate(2)
+        self.message_mutation = _RateGate(2, shared=self.api)
         self.messages: dict[str, _RateGate] = {}
 
 
 _RATE_LOOPS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, _RateRegistry]] = weakref.WeakKeyDictionary()
 
 
+core.db.execute("CREATE TABLE IF NOT EXISTS max_poll_cursor (token_hash TEXT PRIMARY KEY, marker INTEGER NOT NULL)")
 core.db.execute("CREATE TABLE IF NOT EXISTS max_ui (uid TEXT PRIMARY KEY, menu_mid TEXT, btn TEXT)")
 core.db.execute("CREATE TABLE IF NOT EXISTS max_draft_ui (mid TEXT PRIMARY KEY, did INTEGER, attempt INTEGER)")
 core.db.execute("CREATE TABLE IF NOT EXISTS max_draft_recipient (mid TEXT PRIMARY KEY, uid TEXT)")
@@ -156,18 +164,19 @@ class Max(core.Adapter):
         preflight = kw.pop("_preflight", None)
         rate_key = str(kw.pop("_rate_key", "global"))
         rates = self._rates()
-        await rates.api.wait()
+        gate = rates.api
         if path == "/answers":
-            await rates.answers.setdefault(rate_key, _RateGate(2)).wait()
+            gate = rates.answers.setdefault(rate_key, _RateGate(2, shared=rates.api))
         elif path == "/messages":
             if method == "POST":
                 params = kw.get("params") or {}
                 target = next((f"{k}:{params[k]}" for k in ("user_id", "chat_id") if k in params), "unknown")
-                await rates.messages.setdefault(target, _RateGate(2)).wait()
+                gate = rates.messages.setdefault(target, _RateGate(2, shared=rates.api))
             elif method in ("PUT", "DELETE"):
                 # The edit/delete API has the same documented 2 rps cap. message_id
                 # does not identify its chat locally, so use a conservative shared gate.
-                await rates.message_mutation.wait()
+                gate = rates.message_mutation
+        await gate.wait()
         if preflight is not None:
             preflight()
         started = time.monotonic()
@@ -1188,7 +1197,9 @@ class Max(core.Adapter):
 
     # --- входящие ---
     async def run(self):
-        marker = None
+        queue = spaces.queue_db()
+        saved = queue.execute("SELECT marker FROM max_poll_cursor WHERE token_hash=?", (self._rate_token,)).fetchone()
+        marker = saved[0] if saved else None
         types = "message_created,message_callback,bot_started"
         while True:
             try:
@@ -1215,7 +1226,17 @@ class Max(core.Adapter):
                         await asyncio.gather(*batch)
                 finally:
                     self._tasks.difference_update(batch)
-                marker = data.get("marker", marker)
+                next_marker = data.get("marker")
+                if next_marker is not None and next_marker != marker:
+                    # A crash before this commit can replay the batch. Event keys deduplicate it.
+                    try:
+                        queue.execute("INSERT OR REPLACE INTO max_poll_cursor(token_hash,marker) VALUES(?,?)",
+                                      (self._rate_token, next_marker))
+                        queue.commit()
+                    except Exception:
+                        queue.rollback()
+                        raise
+                    marker = next_marker
                 if core.SHUTTING_DOWN:
                     return
                 # MAX specifies at least 300 ms between polling requests. A fast
@@ -1371,7 +1392,8 @@ class Max(core.Adapter):
             return await self.notify(uid, "🔄 Бот перезапускается. Пришлите материал через минуту.")
         caption_ok = core.caption_ok(body.get("text"))
         if videos:
-            caption_ok = video_analysis.accept_video(caption_ok, source_key)
+            version = m.get("_video_consent", "") if source_key else video_analysis.auto_version()
+            caption_ok = video_analysis.accept_video(caption_ok, source_key, version)
         if not caption_ok:
             return await self.notify(uid, core.CAPTION_ASK)
         progress_mid = None

@@ -174,7 +174,7 @@ def _scrub_terminal(d):
         core.db.execute("DELETE FROM max_approval_delivery WHERE did=?", (d["id"],))
     if d.get("source_key"):
         queue = spaces.queue_db()
-        queue.execute("UPDATE max_inbox SET state='done',payload='',error='' WHERE event_key=?", (d["source_key"],))
+        queue.execute("UPDATE max_inbox SET state='done',payload='',generation='',error='' WHERE event_key=?", (d["source_key"],))
 
 
 def startup():

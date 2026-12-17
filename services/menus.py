@@ -1,6 +1,7 @@
 """Меню, правила и текстовые диалоги."""
 
 import json
+import sqlite3
 from datetime import datetime
 from heapq import merge
 from itertools import islice
@@ -144,27 +145,40 @@ def rules_command(adapter: core.Adapter, user_id, text: str) -> str | None:
 
 
 
+def _rule_page(table, total, requested):
+    """Одна и та же выборка для текста и кнопок. Резерв под ⏸ сохраняет границы при переключении."""
+    page, size = 0, 0
+    items: list[tuple[int, sqlite3.Row]] = []
+    cursor = core.db.execute(f"SELECT id,text,enabled,revision FROM {table} ORDER BY id DESC")
+    for index, row in enumerate(cursor):
+        number = total - index
+        cost = len(f"{number}. ⏸ {row['text']}\n".encode("utf-16-le")) // 2
+        if items and (len(items) >= 40 or size + cost > 3400):
+            if page >= requested:
+                return page, items[::-1], True
+            page += 1
+            items, size = [], 0
+        items.append((number, row))
+        size += cost
+    return page, items[::-1], False
+
+
 def rules_view(page=0, *, common=False) -> tuple[str, list]:
     enabled, revision = editor_rules.mode(common)
     table = editor_rules.table(common)
     prefix = "m:common_" if common else "m:"
     total = core.db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-    page = min(max(0, page), max(0, (total - 1) // 40))
-    offset = page * 40
-    rows = list(reversed(core.db.execute(f"SELECT id,text,enabled,revision FROM {table} ORDER BY id DESC LIMIT 40 OFFSET ?", (offset,)).fetchall()))
-    numbered = list(enumerate(rows, total - offset - len(rows) + 1))
+    page, numbered, older = _rule_page(table, total, page)
     body = ("\n".join(f"{n}. {'' if r['enabled'] else '⏸ '}{r['text']}" for n, r in numbered)
             or ("Дополнительных правил пока нет." if common else "Пока пусто."))
-    if len(body.encode("utf-16-le")) // 2 > 3500:
-        body = body.encode("utf-16-le")[:3500 * 2].decode("utf-16-le", errors="ignore") + "\n…"
     status = "применяются" if enabled else "отключены"
     title = "Общие правила для всех пространств" if common else "Правила стиля пространства"
     text = f"📝 {title} · {status}\n\n{body}"
     if enabled:
         text += "\n\nВ генерации участвуют до 30 последних включённых правил в пределах 12 000 знаков."
-    if total > len(rows):
-        text += f"\n\nСтраница {page + 1}. Показаны {len(rows)} из {total}."
-    if rows:
+    if total > len(numbered):
+        text += f"\n\nСтраница {page + 1}. Показаны {len(numbered)} из {total}."
+    if numbered:
         text += "\n\n⏸ — отключить правило · ▶️ — включить · 🗑 — удалить."
     dels = [(f"🗑 {n}", f"{prefix}del:{row['id']}" + (f":{page}" if page else "")) for n, row in numbered]
     buttons = [dels[i:i + 4] for i in range(0, len(dels), 4)]
@@ -177,7 +191,7 @@ def rules_view(page=0, *, common=False) -> tuple[str, list]:
     nav = []
     if page:
         nav.append(("Новые →", f"{prefix}rules:{page - 1}"))
-    if offset + 40 < total:
+    if older:
         nav.append(("← Более ранние", f"{prefix}rules:{page + 1}"))
     if nav:
         buttons.append(nav)
@@ -418,16 +432,19 @@ def _inbox_menu(adapter, uid, parts):
     if not core.is_admin(adapter, uid):
         return "⛔ Очередь доступна только администратору.", None
     import max_queue
-    if parts[1] == "inretry" and len(parts) == 3:
-        queue = spaces.queue_db()
-        sql = "UPDATE max_inbox SET state='pending',attempts=0,next_try=0 WHERE event_key=? AND state='failed'"
-        params = [parts[2]]
-        if spaces.active_id() or not core.is_global_admin(adapter, uid):
-            sql += " AND space_id=?"
-            params.append(spaces.active_id())
-        queue.execute(sql, params)
-        queue.commit()
-    return max_queue.view(all_spaces=core.is_global_admin(adapter, uid))
+    all_spaces = core.is_global_admin(adapter, uid)
+    page = 0
+    notice = ""
+    if parts[1] == "inbox" and _valid_numbers(parts[2:], 1):
+        page = int(parts[2])
+    elif parts[1] == "inretry":
+        # Кнопки первой попытки без суффикса совместимы с версией 0.
+        if len(parts) == 3 or (len(parts) == 5 and _valid_numbers(parts[3:], 2)):
+            version, page = (0, 0) if len(parts) == 3 else (int(parts[3]), int(parts[4]))
+            if not max_queue.retry(parts[2], version, all_spaces=all_spaces):
+                notice = "Эта кнопка устарела. Проверьте актуальную очередь.\n\n"
+    text, rows = max_queue.view(all_spaces=all_spaces, page=page)
+    return notice + text, rows
 
 
 def _valid_numbers(parts, count):
