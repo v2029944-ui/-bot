@@ -115,6 +115,29 @@ def test_admin_edits_attachments_in_original_workspace_and_publishes_text_only(r
     run(scenario())
 
 
+def test_media_panel_preserves_last_candidate_and_rejects_invalid_slots(mx, png):
+    did, photo = seed_draft(png)
+    core._set(did, candidates=json.dumps([{"post": "Первый"}, {"post": "Второй"}, {"post": "Третий"}]))
+    before = core.get(did)
+
+    def click(action):
+        return run(core.on_action(mx, "5", action, did, before["attempts"]))
+
+    assert click("media_open_2_turn_1") == (False, "")
+    assert mx.sent("menu")[-1][3][-1][0][1] == f"d:media_open_2:{did}:1"
+    assert click("media_open_2") == (False, "")
+    assert mx.sent("menu")[-1][3][-1][0][1] == f"d:media_back_2:{did}:1"
+    assert click("media_back_2") == (False, "")
+    _, _, post, rows = mx.sent("menu")[-1]
+    assert post == "Третий" and rows[0][0][1] == f"d:choose_2:{did}:1"
+    for action in ("media_open_3", "media_back_3", "media_open_2_turn_0", "media_replace_2",
+                   "media_remove_0", "media_remove_١", "media_left_99"):
+        ok, error = click(action)
+        assert not ok and error
+    assert len(mx.sent("menu")) == 3 and ("max", "5") not in core.WAITING_MEDIA
+    assert core.get(did) == before and Path(photo).exists()
+
+
 @pytest.mark.parametrize("direction,size,corner", [("left", (30, 40), (4, 35)), ("right", (30, 40), (25, 4)),
                                                     ("half", (40, 30), (35, 25))])
 def test_turn_photo_replaces_only_selected_attachment_and_updates_generation_preview(mx, llm, png, direction, size, corner):

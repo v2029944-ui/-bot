@@ -344,50 +344,7 @@ async def _menu(toggle=False, enabled=None, refresh=False, *, adapter=None, uid=
     if (enabled is True or action == "m:compare_pick") and previous and previous["before"] == current:
         return picker_view(previous)
     if action and action.startswith("m:models_"):
-        state = picker_state().get(key)
-        parts = action.split(":")
-        if (not state or len(parts) < 4 or parts[2] != state["token"] or parts[3] != str(state["revision"])):
-            return picker_view(state, "Эта кнопка устарела. Используйте текущий список.") if state else (
-                "Этот список уже закрыт. Откройте выбор моделей заново.", view()[1])
-        if current != state["before"]:
-            picker_state().pop(key, None)
-            return "Настройки уже изменены другим администратором. Откройте список заново.", view()[1]
-        if parts[1] == "models_set" and len(parts) == 6 and parts[4].isdigit() and len(parts[4]) < 8 and parts[5] in ("0", "1"):
-            index = int(parts[4])
-            if index >= len(state["names"]):
-                return picker_view(state, "Неизвестная модель.")
-            name = state["names"][index]
-            selected = state["selected"]
-            if parts[5] == "1" and name not in selected:
-                if len(selected) >= MAX_MODELS:
-                    return picker_view(state, "Можно выбрать не больше четырёх моделей.")
-                selected.append(name)
-            elif parts[5] == "0" and name in selected:
-                selected.remove(name)
-            state["revision"] += 1
-        elif parts[1] == "models_page" and len(parts) == 5 and parts[4].isdigit() and len(parts[4]) < 8:
-            state["page"] = int(parts[4])
-        elif parts[1] == "models_save" and len(parts) == 4:
-            if not 1 <= len(state["selected"]) <= MAX_MODELS:
-                return picker_view(state, "Выберите хотя бы одну модель.")
-            try:
-                catalog = await fetch_catalog()
-                if any(name not in catalog for name in state["selected"]):
-                    return picker_view(state, "Одна из моделей больше не доступна с нужными возможностями. Нажмите «Отмена» и откройте список заново.")
-            except (httpx.HTTPError, ValueError, TypeError, AttributeError):
-                return picker_view(state, "Не удалось проверить каталог. Выбор не сохранён; попробуйте позже.")
-            if config() != state["before"]:
-                picker_state().pop(key, None)
-                return "Настройки изменились. Откройте список заново.", view()[1]
-            _save_config({"enabled": True, "models": state["selected"]})
-            picker_state().pop(key, None)
-            text, rows = view()
-            return "✅ Модели сохранены для всех пространств.\n\n" + text, rows
-        else:
-            return picker_view(state, "Неизвестное действие.")
-        result = picker_view(state)
-        picker_state()[key] = state
-        return result
+        return await _picker_action(key, previous, current, action.split(":"))
     picker_state().pop(key, None)
     if action in ("m:luna_reasoning:low", "m:luna_reasoning:none") and budget_provider():
         import ops
@@ -405,6 +362,10 @@ async def _menu(toggle=False, enabled=None, refresh=False, *, adapter=None, uid=
     opening = refresh or enabled is True or toggle or action == "m:compare_pick"
     if not opening:
         return view()
+    return await _open_picker(key, current, direct_revision, refresh)
+
+
+async def _open_picker(key, current, direct_revision, refresh):
     try:
         catalog = await fetch_catalog()
         recommended = select(catalog) if len(catalog) >= 2 else list(catalog)
@@ -417,3 +378,54 @@ async def _menu(toggle=False, enabled=None, refresh=False, *, adapter=None, uid=
              "selected": selected, "page": 0, "before": current}
     picker_state()[key] = state
     return picker_view(state)
+
+
+async def _picker_action(key, state, current, parts):
+    if (not state or len(parts) < 4 or parts[2] != state["token"] or parts[3] != str(state["revision"])):
+        return picker_view(state, "Эта кнопка устарела. Используйте текущий список.") if state else (
+            "Этот список уже закрыт. Откройте выбор моделей заново.", view()[1])
+    if current != state["before"]:
+        picker_state().pop(key, None)
+        return "Настройки уже изменены другим администратором. Откройте список заново.", view()[1]
+    if parts[1] == "models_save" and len(parts) == 4:
+        return await _save_picker(key, state)
+    if len(parts) < 5 or not parts[4].isdecimal() or len(parts[4]) >= 8:
+        return picker_view(state, "Неизвестное действие.")
+    index = int(parts[4])
+    if parts[1] == "models_page" and len(parts) == 5:
+        state["page"] = index
+    elif parts[1] == "models_set" and len(parts) == 6 and parts[5] in ("0", "1"):
+        if index >= len(state["names"]):
+            return picker_view(state, "Неизвестная модель.")
+        name = state["names"][index]
+        selected = state["selected"]
+        if parts[5] == "1" and name not in selected:
+            if len(selected) >= MAX_MODELS:
+                return picker_view(state, "Можно выбрать не больше четырёх моделей.")
+            selected.append(name)
+        elif parts[5] == "0" and name in selected:
+            selected.remove(name)
+        state["revision"] += 1
+    else:
+        return picker_view(state, "Неизвестное действие.")
+    result = picker_view(state)
+    picker_state()[key] = state
+    return result
+
+
+async def _save_picker(key, state):
+    if not 1 <= len(state["selected"]) <= MAX_MODELS:
+        return picker_view(state, "Выберите хотя бы одну модель.")
+    try:
+        catalog = await fetch_catalog()
+        if any(name not in catalog for name in state["selected"]):
+            return picker_view(state, "Одна из моделей больше не доступна с нужными возможностями. Нажмите «Отмена» и откройте список заново.")
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+        return picker_view(state, "Не удалось проверить каталог. Выбор не сохранён; попробуйте позже.")
+    if config() != state["before"]:
+        picker_state().pop(key, None)
+        return "Настройки изменились. Откройте список заново.", view()[1]
+    _save_config({"enabled": True, "models": state["selected"]})
+    picker_state().pop(key, None)
+    text, rows = view()
+    return "✅ Модели сохранены для всех пространств.\n\n" + text, rows

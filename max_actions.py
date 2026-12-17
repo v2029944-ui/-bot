@@ -27,6 +27,10 @@ core.db.execute("""CREATE TABLE IF NOT EXISTS max_handoff_notices (
     space_id INTEGER DEFAULT 0, text TEXT, state TEXT DEFAULT 'pending',
     attempts INTEGER DEFAULT 0, next_try REAL DEFAULT 0, created REAL,
     last_error TEXT DEFAULT '', UNIQUE(event_key,kind,uid))""")
+schema.add_columns(core.db, "max_handoff_notices", ("closed_at REAL",))
+core.db.execute("CREATE INDEX IF NOT EXISTS max_handoff_failure_age ON max_handoff_failures(failed_at)")
+core.db.execute("""CREATE INDEX IF NOT EXISTS max_handoff_notice_age
+                   ON max_handoff_notices(state,COALESCE(closed_at,created))""")
 core.db.execute("CREATE INDEX IF NOT EXISTS max_handoff_notice_due ON max_handoff_notices(state,next_try,id)")
 core.db.commit()
 
@@ -73,7 +77,7 @@ def recover():
     core.db.execute("UPDATE max_actions SET state='pending' WHERE state='processing'")
     core.db.execute("UPDATE max_actions SET state='handoff' WHERE state='handoff_processing'")
     core.db.execute("""UPDATE max_handoff_notices
-                       SET state='unknown',last_error='Процесс остановился во время отправки; результат неизвестен'
+                       SET state='unknown',closed_at=unixepoch(),last_error='Процесс остановился во время отправки; результат неизвестен'
                        WHERE state='sending'""")
     core.db.commit()
 
@@ -275,14 +279,14 @@ class Worker:
                 await adapter.notify(row["uid"], row["text"])
         except asyncio.CancelledError:
             core.db.execute("""UPDATE max_handoff_notices
-                               SET state='unknown',last_error='Отправка прервана; результат неизвестен'
+                               SET state='unknown',closed_at=unixepoch(),last_error='Отправка прервана; результат неизвестен'
                                WHERE id=? AND state='sending'""", (row["id"],))
             core.db.commit()
             raise
         except Exception as exc:
             self._notice_failed(row, exc)
             return
-        core.db.execute("UPDATE max_handoff_notices SET state='done',last_error='' WHERE id=? AND state='sending'", (row["id"],))
+        core.db.execute("UPDATE max_handoff_notices SET state='done',closed_at=unixepoch(),last_error='' WHERE id=? AND state='sending'", (row["id"],))
         core.db.commit()
 
     def _notice_prepare_failed(self, row, exc):
@@ -298,7 +302,7 @@ class Worker:
     def _skip_notice(self, row, reason):
         db = spaces.queue_db()
         db.execute("""UPDATE max_handoff_notices
-                      SET state='skipped',next_try=0,last_error=?
+                      SET state='skipped',closed_at=unixepoch(),next_try=0,last_error=?
                       WHERE id=? AND state='sending'""", (reason[:240], row["id"]))
         db.commit()
 
@@ -315,9 +319,10 @@ class Worker:
             # The request may have reached MAX (408/5xx/read-write failure). Do not
             # automatically retry an ambiguous notification and risk duplicates.
             state, delay = "unknown", 0
-        core.db.execute("""UPDATE max_handoff_notices SET state=?,attempts=?,next_try=?,last_error=?
+        core.db.execute("""UPDATE max_handoff_notices SET state=?,attempts=?,next_try=?,last_error=?,closed_at=?
                            WHERE id=?""",
-                        (state, attempts, time.time() + delay if delay else 0, core.err(exc)[:240], row["id"]))
+                        (state, attempts, time.time() + delay if delay else 0, core.err(exc)[:240],
+                         None if delay else time.time(), row["id"]))
         core.db.commit()
 
     def schedule(self):

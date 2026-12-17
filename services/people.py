@@ -282,43 +282,23 @@ def reqs_view(adapter: core.Adapter) -> tuple[str, list]:
 
 
 async def people_menu(adapter: core.Adapter, act: str, parts: list[str], uid: str = "") -> tuple[str, list | None]:
-    actor = uid
-    def arg(i):
-        return parts[i] if len(parts) > i else ""
+    arg = parts[2] if len(parts) > 2 else ""
+    target = parts[3] if len(parts) > 3 else ""
     global_only = _global_roles_only(adapter)
-    if global_only and act in ("acc", "prole", "proleok") and arg(2) == "adm":
+    if global_only and act in ("acc", "prole", "proleok") and arg == "adm":
         return "Администраторы задаются в MAX_ADMINS.", None
     protected = global_only or (spaces.INSTALLED and not spaces.active_id() and spaces.configured_root(spaces.root().db))
     if protected and act in ("pset", "prole", "proleok", "pdel", "pdelok"):
-        target = arg(3) if act in ("prole", "proleok") else arg(2)
-        if target in core._base_admins(adapter):
+        person_id = target if act in ("prole", "proleok") else arg
+        if person_id in core._base_admins(adapter):
             return "Это защищённый владелец или главный администратор. Владелец меняется в настройках пространства, MAX_ADMINS — в .env.", [[("← Люди", "m:people")]]
     if act == "people":
-        page = int(arg(2)) if arg(2).isascii() and arg(2).isdigit() and len(arg(2)) < 8 else 0
+        page = int(arg) if arg.isascii() and arg.isdigit() and len(arg) < 8 else 0
         return core.people_view(adapter, page)
     if act == "reqs":
         return core.reqs_view(adapter)
     if act == "acc":
-        role, uid = arg(2), arg(3)
-        role = "member" if role in ("emp", "apr") else role
-        r = core.db.execute("SELECT * FROM requests WHERE platform=? AND uid=? AND status='pending'",
-                       (adapter.name, uid)).fetchone()
-        if not r:
-            return "Эта заявка уже обработана.", None
-        who = r["name"] or uid
-        if role == "no":
-            core.db.execute("UPDATE requests SET status='rejected', created=? WHERE platform=? AND uid=?",
-                       (time.time(), adapter.name, uid))
-            core.db.commit()
-            return f"🚫 Заявка отклонена: {who}.", None
-        if role not in core.ROLE_NAME:
-            return "Неизвестная роль.", None
-        core._add_person(adapter, uid, r["name"], role)
-        try:  # единственное сообщение незнакомцу: доступ открыт
-            await adapter.send_menu(uid, core.ACCESS_WELCOME[role], None)
-        except Exception:
-            core.log.warning("не удалось сообщить %s о доступе", uid, exc_info=True)
-        return f"✅ {who} добавлен: {core.ROLE_NAME[role]}.", None
+        return await _decide_request(adapter, target, arg)
     if act in ("pause", "pauseset"):
         return "Пауза больше не поддерживается. Бот принимает материалы.", None
     if act == "upd":
@@ -326,57 +306,86 @@ async def people_menu(adapter: core.Adapter, act: str, parts: list[str], uid: st
     if act == "updgo":
         return ops.upd_go(adapter, uid)
     if act == "pset":
-        p = core._person(adapter, arg(2))
-        if not p:
-            return core.people_view(adapter)
-        who = p["name"] or p["uid"]
-        rows = [[("🗑 Убрать", f"m:pdel:{p['uid']}"), ("← Назад", "m:people")]]
-        title = f"{who} (id {p['uid']}) — сейчас: {core.ROLE_NAME[p['role']]}."
-        if not global_only:
-            rows.insert(0, [((("✓ " if p["role"] == r else "") + f"{core.ROLE_ICON[r]} {core.ROLE_NAME[r].capitalize()}"),
-                             f"m:prole:{r}:{p['uid']}") for r in ("member", "adm")])
-            title += "\nВыберите новую роль:"
-        return title, rows
+        return _person_settings(adapter, arg, global_only)
     if act in ("prole", "proleok"):
-        role, uid = arg(2), arg(3)
-        role = "member" if role in ("emp", "apr") else role
-        p = core._person(adapter, uid)
-        if not p or role not in core.ROLE_NAME:
-            return core.people_view(adapter)
-        who = p["name"] or uid
-        if p["role"] == role:
-            return f"{who} уже {core.ROLE_NAME[role]}.", [[("← Назад", f"m:pset:{uid}")]]
-        if p["role"] == "adm" and len(adapter.admins) <= 1:
-            return "⛔ Нельзя снять права с последнего администратора.", [[("← Назад", f"m:pset:{uid}")]]
-        if act == "prole":
-            warn = ("\nАдминистратор добавляет и убирает людей, управляет настройками и всеми постами своего пространства."
-                    if role == "adm" else "")
-            return (f"Сменить роль: {who} — {core.ROLE_NAME[p['role']]} → {core.ROLE_NAME[role]}?{warn}",
-                    [[("Да, сменить", _people_confirmation(adapter, actor, f"m:proleok:{role}:{uid}", p)), ("Отмена", f"m:pset:{uid}")]])
-        core._add_person(adapter, uid, p["name"], role)
-        try:
-            message = f"Ваша роль изменена: {core.ROLE_NAME[role]}."
-            if role == "member":
-                message += "\n" + core.SUBMISSION_HELP
-            buttons = [[("⚙️ Меню админа", "m:admin")]] if core.is_admin(adapter, uid) else None
-            await adapter.send_menu(uid, message, buttons)
-        except Exception:
-            core.log.warning("не удалось сообщить %s о новой роли", uid, exc_info=True)
-        return f"✅ {who}: теперь {core.ROLE_NAME[role]}.", [[("← К списку", "m:people")]]
-    if act == "pdel":
-        p = core._person(adapter, arg(2))
-        if not p:
-            return core.people_view(adapter)
-        if p["role"] == "adm" and len(adapter.admins) <= 1:
-            return "⛔ Нельзя убрать последнего администратора.", [[("← Назад", f"m:pset:{p['uid']}")]]
+        return await _change_role(adapter, uid, target, arg, confirmed=act == "proleok")
+    if act in ("pdel", "pdelok"):
+        return _remove_from_menu(adapter, uid, arg, confirmed=act == "pdelok")
+    return "Выберите действие:", core.menu_for(adapter, "")
+
+
+async def _decide_request(adapter, uid, role):
+    role = "member" if role in ("emp", "apr") else role
+    r = core.db.execute("SELECT * FROM requests WHERE platform=? AND uid=? AND status='pending'",
+                        (adapter.name, uid)).fetchone()
+    if not r:
+        return "Эта заявка уже обработана.", None
+    who = r["name"] or uid
+    if role == "no":
+        core.db.execute("UPDATE requests SET status='rejected', created=? WHERE platform=? AND uid=?",
+                        (time.time(), adapter.name, uid))
+        core.db.commit()
+        return f"🚫 Заявка отклонена: {who}.", None
+    if role not in core.ROLE_NAME:
+        return "Неизвестная роль.", None
+    core._add_person(adapter, uid, r["name"], role)
+    try:  # единственное сообщение незнакомцу: доступ открыт
+        await adapter.send_menu(uid, core.ACCESS_WELCOME[role], None)
+    except Exception:
+        core.log.warning("не удалось сообщить %s о доступе", uid, exc_info=True)
+    return f"✅ {who} добавлен: {core.ROLE_NAME[role]}.", None
+
+
+def _person_settings(adapter, uid, global_only):
+    p = core._person(adapter, uid)
+    if not p:
+        return core.people_view(adapter)
+    who = p["name"] or p["uid"]
+    rows = [[("🗑 Убрать", f"m:pdel:{p['uid']}"), ("← Назад", "m:people")]]
+    title = f"{who} (id {p['uid']}) — сейчас: {core.ROLE_NAME[p['role']]}."
+    if not global_only:
+        rows.insert(0, [((("✓ " if p["role"] == r else "") + f"{core.ROLE_ICON[r]} {core.ROLE_NAME[r].capitalize()}"),
+                         f"m:prole:{r}:{p['uid']}") for r in ("member", "adm")])
+        title += "\nВыберите новую роль:"
+    return title, rows
+
+
+async def _change_role(adapter, actor, uid, role, *, confirmed):
+    role = "member" if role in ("emp", "apr") else role
+    p = core._person(adapter, uid)
+    if not p or role not in core.ROLE_NAME:
+        return core.people_view(adapter)
+    who = p["name"] or uid
+    if p["role"] == role:
+        return f"{who} уже {core.ROLE_NAME[role]}.", [[("← Назад", f"m:pset:{uid}")]]
+    if p["role"] == "adm" and len(adapter.admins) <= 1:
+        return "⛔ Нельзя снять права с последнего администратора.", [[("← Назад", f"m:pset:{uid}")]]
+    if not confirmed:
+        warn = ("\nАдминистратор добавляет и убирает людей, управляет настройками и всеми постами своего пространства."
+                if role == "adm" else "")
+        return (f"Сменить роль: {who} — {core.ROLE_NAME[p['role']]} → {core.ROLE_NAME[role]}?{warn}",
+                [[("Да, сменить", _people_confirmation(adapter, actor, f"m:proleok:{role}:{uid}", p)), ("Отмена", f"m:pset:{uid}")]])
+    core._add_person(adapter, uid, p["name"], role)
+    try:
+        message = f"Ваша роль изменена: {core.ROLE_NAME[role]}."
+        if role == "member":
+            message += "\n" + core.SUBMISSION_HELP
+        buttons = [[("⚙️ Меню админа", "m:admin")]] if core.is_admin(adapter, uid) else None
+        await adapter.send_menu(uid, message, buttons)
+    except Exception:
+        core.log.warning("не удалось сообщить %s о новой роли", uid, exc_info=True)
+    return f"✅ {who}: теперь {core.ROLE_NAME[role]}.", [[("← К списку", "m:people")]]
+
+
+def _remove_from_menu(adapter, actor, uid, *, confirmed):
+    p = core._person(adapter, uid)
+    if not p:
+        return core.people_view(adapter)
+    if p["role"] == "adm" and len(adapter.admins) <= 1:
+        return "⛔ Нельзя убрать последнего администратора.", [[("← Назад", f"m:pset:{p['uid']}")]]
+    if not confirmed:
         return (f"Убрать {p['name'] or p['uid']} из списка? Он перестанет присылать фото.",
                 [[("Да, убрать", _people_confirmation(adapter, actor, f"m:pdelok:{p['uid']}", p)), ("Отмена", "m:people")]])
-    if act == "pdelok":
-        p = core._person(adapter, arg(2))
-        if p and p["role"] == "adm" and len(adapter.admins) <= 1:  # иначе бот остался бы без админа и открылся всем
-            return "⛔ Нельзя убрать последнего администратора.", [[("← Назад", f"m:pset:{p['uid']}")]]
-        if p:
-            core._remove_person(adapter, p["uid"], p["name"])
-        text, rows = core.people_view(adapter)
-        return ("🗑 Убран.\n\n" if p else "") + text, rows
-    return "Выберите действие:", core.menu_for(adapter, "")
+    core._remove_person(adapter, p["uid"], p["name"])
+    text, rows = core.people_view(adapter)
+    return "🗑 Убран.\n\n" + text, rows

@@ -14,6 +14,7 @@ from services import video_analysis
 from services.media import discard_media, draft_attachments, prepare_attachment, rotate_attachment
 
 PROMPT = "Пришлите фото или видео одним сообщением."
+MISSING_ATTACHMENT = "Вложение не найдено. Откройте актуальный список."
 PANEL_ACTION = re.compile(r"media_(open|back)(?:_([0-9]{1,2}))?(?:_turn_([0-9]{1,2}))?")
 TURN_DIRECTIONS = {"left": "↶ Влево", "right": "↷ Вправо", "half": "↻ На 180°"}
 
@@ -23,71 +24,83 @@ async def on_action(adapter, uid, action, draft):
         return False, "Вложения редактируются в MAX."
     if core._parse_marks(draft.get("published_to")) or draft.get("publish_progress") not in (None, "", "{}"):
         return False, "Публикация уже началась. Вложения менять нельзя."
-    did, attempt = draft["id"], draft["attempts"]
-    panel = PANEL_ACTION.fullmatch(action)
-    if panel:
-        mode, slot, turn = panel.groups()
-        options = json.loads(draft.get("candidates") or "[]")
-        if slot is not None and (int(slot) >= len(options) or not options[int(slot)].get("post")):
-            return False, "Этот вариант недоступен."
-        if mode == "back":
-            if slot is None:
-                return False, "Откройте актуальную карточку поста."
-            rows = comparison.approval_rows(did, attempt, int(slot)) + video_analysis.card_rows(draft)
-            await adapter.send_menu(str(uid), options[int(slot)]["post"], rows)
-            return False, ""
-
-        items = draft_attachments(draft)
-        open_action = f"media_open_{slot}" if slot is not None else "media_open"
-        if turn is not None:
-            number = int(turn)
-            if not 1 <= number <= len(items):
-                return False, "Вложение не найдено. Откройте актуальный список."
-            rows = [[(label, f"d:media_{direction}_{number}:{did}:{attempt}") for direction, label in TURN_DIRECTIONS.items()],
-                    [("← К вложениям", f"d:{open_action}:{did}:{attempt}")]]
-            await adapter.send_menu(str(uid), f"Повернуть вложение №{number}", rows)
-            return False, ""
-
-        lines = [f"Вложения поста №{did} · {len(items)} из {core.MAX_ALBUM_ITEMS}"]
-        rows = []
-        for number, item in enumerate(items, 1):
-            lines.append(f"№{number} · {'Видео' if item['type'] == 'video' else 'Фото'}")
-            rows.append([(f"↻ Повернуть №{number}", f"d:{open_action}_turn_{number}:{did}:{attempt}"),
-                         (f"Заменить №{number}", f"d:media_replace_{number}:{did}:{attempt}"),
-                         (f"Удалить №{number}", f"d:media_remove_{number}:{did}:{attempt}")])
-        if len(items) < core.MAX_ALBUM_ITEMS:
-            rows.append([("➕ Добавить", f"d:media_add:{did}:{attempt}")])
-        back = f"media_back_{slot}" if slot is not None else ("show" if options else "back")
-        rows.append([("← К посту", f"d:{back}:{did}:{attempt}")])
-        await adapter.send_menu(str(uid), "\n".join(lines), rows)
-        return False, ""
+    if panel := PANEL_ACTION.fullmatch(action):
+        return await _show_panel(adapter, uid, draft, panel)
 
     items = draft_attachments(draft)
-    index: int | None = None
-    if action != "media_add":
-        verb, _, suffix = action.rpartition("_")
-        direction = verb.removeprefix("media_")
-        if (direction not in ("replace", "remove") and direction not in TURN_DIRECTIONS
-                or not suffix.isascii()
-                or not suffix.isdecimal() or len(suffix) > 2 or not 1 <= int(suffix) <= len(items)):
-            return False, "Вложение не найдено. Откройте актуальный список."
-        index = int(suffix) - 1
-        if direction == "remove":
-            del items[index]
-            return await core._guard(_save(adapter, uid, draft, items, set()))
-        if direction in TURN_DIRECTIONS:
-            return await core._guard(_turn(adapter, uid, draft, items, index, direction))
-    elif len(items) >= core.MAX_ALBUM_ITEMS:
-        return False, f"В посте уже {core.MAX_ALBUM_ITEMS} вложений. Сначала удалите одно из них."
+    if action == "media_add":
+        if len(items) >= core.MAX_ALBUM_ITEMS:
+            return False, f"В посте уже {core.MAX_ALBUM_ITEMS} вложений. Сначала удалите одно из них."
+        return _request_upload(adapter, uid, draft, None)
 
+    verb, _, suffix = action.rpartition("_")
+    direction = verb.removeprefix("media_")
+    if not re.fullmatch(r"[0-9]{1,2}", suffix) or not 1 <= int(suffix) <= len(items):
+        return False, MISSING_ATTACHMENT
+    index = int(suffix) - 1
+    if direction == "replace":
+        return _request_upload(adapter, uid, draft, index)
+    if direction == "remove":
+        del items[index]
+        return await core._guard(_save(adapter, uid, draft, items, set()))
+    if direction in TURN_DIRECTIONS:
+        return await core._guard(_turn(adapter, uid, draft, items, index, direction))
+    return False, MISSING_ATTACHMENT
+
+
+def _request_upload(adapter, uid, draft, index: int | None):
     from services.menus import clear_input
 
+    did, attempt = draft["id"], draft["attempts"]
     clear_input(adapter, uid)
     spaces.clear_root_workspace_input(uid)
     spaces.select_for_draft_input(uid)
     key = (adapter.name, str(uid))
     core.WAITING_MEDIA[key] = {"did": did, "attempt": attempt, "index": index, "token": secrets.token_urlsafe(8)}
     return False, (f"Пришлите одно фото или видео вместо вложения №{index + 1}." if index is not None else PROMPT)
+
+
+async def _show_panel(adapter, uid, draft, panel):
+    did, attempt = draft["id"], draft["attempts"]
+    mode, slot, turn = panel.groups()
+    options = json.loads(draft.get("candidates") or "[]")
+    if slot is not None and (int(slot) >= len(options) or not options[int(slot)].get("post")):
+        return False, "Этот вариант недоступен."
+    if mode == "back":
+        if slot is None:
+            return False, "Откройте актуальную карточку поста."
+        rows = comparison.approval_rows(did, attempt, int(slot)) + video_analysis.card_rows(draft)
+        await adapter.send_menu(str(uid), options[int(slot)]["post"], rows)
+        return False, ""
+
+    items = draft_attachments(draft)
+    open_action = f"media_open_{slot}" if slot is not None else "media_open"
+    if turn is not None:
+        number = int(turn)
+        if not 1 <= number <= len(items):
+            return False, MISSING_ATTACHMENT
+        rows = [[(label, f"d:media_{direction}_{number}:{did}:{attempt}") for direction, label in TURN_DIRECTIONS.items()],
+                [("← К вложениям", f"d:{open_action}:{did}:{attempt}")]]
+        await adapter.send_menu(str(uid), f"Повернуть вложение №{number}", rows)
+    else:
+        back = f"media_back_{slot}" if slot is not None else ("show" if options else "back")
+        text, rows = _attachment_list(items, did, attempt, open_action, back)
+        await adapter.send_menu(str(uid), text, rows)
+    return False, ""
+
+
+def _attachment_list(items, did, attempt, open_action, back):
+    lines = [f"Вложения поста №{did} · {len(items)} из {core.MAX_ALBUM_ITEMS}"]
+    rows = []
+    for number, item in enumerate(items, 1):
+        lines.append(f"№{number} · {'Видео' if item['type'] == 'video' else 'Фото'}")
+        rows.append([(f"↻ Повернуть №{number}", f"d:{open_action}_turn_{number}:{did}:{attempt}"),
+                     (f"Заменить №{number}", f"d:media_replace_{number}:{did}:{attempt}"),
+                     (f"Удалить №{number}", f"d:media_remove_{number}:{did}:{attempt}")])
+    if len(items) < core.MAX_ALBUM_ITEMS:
+        rows.append([("➕ Добавить", f"d:media_add:{did}:{attempt}")])
+    rows.append([("← К посту", f"d:{back}:{did}:{attempt}")])
+    return "\n".join(lines), rows
 
 
 async def _turn(adapter, uid, draft, items, index, direction):

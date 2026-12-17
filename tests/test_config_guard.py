@@ -9,7 +9,7 @@ import core
 import main
 
 ROOT = Path(__file__).resolve().parents[1]
-INTERNAL = {"REQ_STAMP"}
+INTERNAL = {"BOT_RUNTIME_DIR", "POLL_HEARTBEAT"}
 
 
 def _vars_read_by_code() -> set[str]:
@@ -57,9 +57,28 @@ def test_missing_base_url_is_reported(monkeypatch):
         run(core._openai("sys", "text", None))  # до запроса в сеть не доходит
 
 
+@pytest.mark.parametrize("address", [
+    "http://provider.test/v1", "https:///v1", "https://provider.test:wrong/v1",
+    "https://provider.test:99999/v1", "https://provider.test:0", "https://a b.test/v1",
+    "https://staff:secret@provider.test/v1", "https://provider.test/v1?auth=secret",
+    "https://provider.test/#secret", "https://provider.test\\other",
+])
+def test_invalid_llm_endpoint_is_rejected_before_sending_credentials(monkeypatch, address):
+    from services import generation
+
+    monkeypatch.setattr(core, "PROVIDER", "openai")
+    monkeypatch.setenv("LLM_BASE_URL", address)
+    monkeypatch.setenv("LLM_API_KEY", "unit-test-key")
+    with pytest.raises(RuntimeError, match="LLM_BASE_URL") as exc:
+        run(generation.chat_completion({"model": "test"}))
+    assert "secret" not in str(exc.value) and "unit-test-key" not in str(exc.value)
+
+
 def test_aitunnel_key_with_foreign_address_is_reported(monkeypatch):
     monkeypatch.setattr(core, "PROVIDER", "openai")
     monkeypatch.setenv("LLM_API_KEY", "sk-aitunnel-abc")
+    monkeypatch.setenv("LLM_BASE_URL", "https://example.test/aitunnel")
+    assert "AITunnel" in core.llm_config_problem()
     monkeypatch.setenv("LLM_BASE_URL", "https://api.openai.com/v1")
     assert "AITunnel" in core.llm_config_problem()
     monkeypatch.setenv("LLM_BASE_URL", "https://api.aitunnel.ru/v1")

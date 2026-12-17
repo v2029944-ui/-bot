@@ -1018,6 +1018,31 @@ def test_primary_owner_cannot_view_or_retry_foreign_queue_or_see_global_balance(
     assert "Общий баланс" in run(core.on_menu(ad, "1", "m:status"))[0]
 
 
+def test_status_filters_history_and_balance_even_when_root_id_is_zero(runtime, monkeypatch):
+    ad, _ = runtime
+    child = spaces.get(create(ad)["id"])
+    balance = AsyncMock(return_value="ОБЩИЙ БАЛАНС")
+    monkeypatch.setattr(core, "aitunnel_balance", balance)
+    monkeypatch.setattr(ops, "version", AsyncMock(return_value="test"))
+    db = spaces.root().db
+    for sid, tag in [(0, "ROOT"), (child.id, "TEAM")]:
+        db.execute("""INSERT INTO max_handoff_failures(event_key,space_id,failed_at,reason)
+                      VALUES(?,?,?,?)""", (tag, sid, time.time(), tag))
+    db.execute("""INSERT INTO max_handoff_notices(event_key,space_id,state)
+                  VALUES('TEAM',?,'unknown')""", (child.id,))
+    db.commit()
+
+    local = run(core.status_text(ad, include_global=False))
+    assert "ROOT" in local and "TEAM" not in local and "Не завершены предупреждения" not in local
+    with spaces.enter(child):
+        scoped = run(core.status_text(core.ADAPTERS["max"], include_global=True))
+    assert "TEAM" in scoped and "ROOT" not in scoped and "Не завершены предупреждения" in scoped
+    balance.assert_not_awaited()
+    whole = run(core.status_text(ad, include_global=True))
+    assert all(part in whole for part in ("ROOT", "TEAM", "ОБЩИЙ БАЛАНС"))
+    balance.assert_awaited_once_with()
+
+
 @pytest.mark.parametrize("service_only", [False, True])
 def test_status_aggregates_active_spaces_and_scopes_workspace_view(runtime, llm, monkeypatch, service_only):
     ad, _ = runtime

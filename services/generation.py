@@ -29,8 +29,16 @@ def llm_config_problem() -> str | None:
     if not base:
         return ("Не задан LLM_BASE_URL. Укажите адрес вашего провайдера нейросети, "
                 "например LLM_BASE_URL=https://api.aitunnel.ru/v1")
-    if "aitunnel" in core.env("LLM_API_KEY", "").lower() and "aitunnel" not in base.lower():
-        return (f"Ключ от AITunnel (sk-aitunnel-...), а LLM_BASE_URL указывает на {base}. "
+    # Parse with the same client that sends the bearer token. Never echo the URL.
+    try:
+        url = httpx.URL(base)
+    except (httpx.InvalidURL, ValueError):
+        return "Некорректный LLM_BASE_URL. Укажите HTTPS-адрес провайдера."
+    if (url.scheme != "https" or not url.host or url.userinfo or (url.port is not None and not 1 <= url.port <= 65535)
+            or any(c.isspace() or c in "\\?#@" for c in base) or "%" in url.host):
+        return "LLM_BASE_URL должен быть HTTPS-адресом без логина, пароля, параметров и фрагмента."
+    if "aitunnel" in core.env("LLM_API_KEY", "").lower() and (url.host != "api.aitunnel.ru" or url.port is not None):
+        return ("Для ключа AITunnel нужен официальный адрес провайдера. "
                 "Поставьте LLM_BASE_URL=https://api.aitunnel.ru/v1 или смените ключ.")
     return openai_direct.config_problem()
 

@@ -19,12 +19,13 @@ import comparison
 import configuration
 import core
 import dialog_state
+import healthcheck
 import max_actions
 import max_queue
 import max_tls
 import post_footer
 import spaces
-from services import publication, review_media, video_analysis
+from services import publication, review_media, storage, video_analysis
 from services.people import REVIEW_ALL_BUTTON
 
 log = logging.getLogger("max")
@@ -33,6 +34,7 @@ REVIEW_CLEANUP_BATCH = 20
 REVIEW_CLEANUP_TIMEOUT = 10
 REVIEW_CLEANUP_BUDGET = 15
 REVIEW_CLEANUP_ATTEMPTS = 5
+UPLOAD_CACHE_LIMIT = 256
 
 
 class MaxOperationRejected(RuntimeError):
@@ -46,6 +48,10 @@ class _RateGate:
         self.limit, self.period = limit, period
         self._times: list[float] = []
         self._shared = shared
+        self._waiting = 0
+
+    def idle(self, now):
+        return not self._waiting and (not self._times or now - self._times[-1] >= self.period)
 
     def _delay(self, now):
         self._times = [t for t in self._times if now - t < self.period]
@@ -62,7 +68,11 @@ class _RateGate:
                 for gate in gates:
                     gate._times.append(now)
                 return
-            await asyncio.sleep(max(0.001, delay))
+            self._waiting += 1
+            try:
+                await asyncio.sleep(max(0.001, delay))
+            finally:
+                self._waiting -= 1
 
 
 class _RateRegistry:
@@ -71,6 +81,18 @@ class _RateRegistry:
         self.answers: dict[str, _RateGate] = {}
         self.message_mutation = _RateGate(2, shared=self.api)
         self.messages: dict[str, _RateGate] = {}
+        self._sweep_at = time.monotonic() + self.api.period
+
+    def prune(self):
+        # No await between looking up a gate and entering wait(). Sleeping callers
+        # still own their gate, even when all previous reservations have expired.
+        now = time.monotonic()
+        if now >= self._sweep_at:
+            for group in (self.messages, self.answers):
+                for key, gate in list(group.items()):
+                    if gate.idle(now):
+                        del group[key]
+            self._sweep_at = now + self.api.period
 
 
 _RATE_LOOPS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, _RateRegistry]] = weakref.WeakKeyDictionary()
@@ -89,6 +111,7 @@ core.db.execute("""CREATE TABLE IF NOT EXISTS max_ui_cleanup (
     PRIMARY KEY(op,mid))""")
 core.db.execute("CREATE INDEX IF NOT EXISTS max_ui_cleanup_due ON max_ui_cleanup(next_try,created)")
 core.db.execute("CREATE TABLE IF NOT EXISTS max_notices (mid TEXT PRIMARY KEY, uid TEXT, remaining INTEGER)")
+core.db.execute("CREATE INDEX IF NOT EXISTS max_notices_uid ON max_notices(uid)")
 core.db.execute("CREATE TABLE IF NOT EXISTS max_button_cache (mid TEXT PRIMARY KEY, attachments TEXT)")
 core.db.execute("""DELETE FROM max_button_cache WHERE mid NOT IN (
     SELECT u.mid FROM max_draft_ui u JOIN drafts d ON d.id=u.did
@@ -152,7 +175,9 @@ class Max(core.Adapter):
     def _rates(self) -> _RateRegistry:
         loop = asyncio.get_running_loop()
         registries = _RATE_LOOPS.setdefault(loop, {})
-        return registries.setdefault(self._rate_token, _RateRegistry())
+        if self._rate_token not in registries:
+            registries[self._rate_token] = _RateRegistry()
+        return registries[self._rate_token]
 
     def not_sent(self, e):
         """MAX ответил отказом 4xx (кроме таймаута 408): сообщение не создано."""
@@ -164,6 +189,7 @@ class Max(core.Adapter):
         preflight = kw.pop("_preflight", None)
         rate_key = str(kw.pop("_rate_key", "global"))
         rates = self._rates()
+        rates.prune()
         gate = rates.api
         if path == "/answers":
             gate = rates.answers.setdefault(rate_key, _RateGate(2, shared=rates.api))
@@ -269,6 +295,8 @@ class Max(core.Adapter):
                 token = await upload(path)
             finally:
                 log.info("timing stage=max_upload kind=%s seconds=%.3f", kind, time.monotonic() - started)
+            if key not in self._upload_cache and len(self._upload_cache) >= UPLOAD_CACHE_LIMIT:
+                del self._upload_cache[next(iter(self._upload_cache))]
             self._upload_cache[key] = (signature, token, time.monotonic() + 600)
             return token
 
@@ -374,6 +402,48 @@ class Max(core.Adapter):
             self._queue_ui_cleanup("strip_draft" if draft_buttons else "strip_admin", prev["mid"])
         return ok
 
+    @staticmethod
+    def _filter_buttons(rows, draft_buttons, private_uid, remove_payload):
+        if remove_payload is not None:
+            return [[b for b in row if b.get("type") != "callback" or b.get("payload") != remove_payload]
+                    for row in rows]
+        if private_uid is not None:
+            return [[b for b in row if b.get("type") != "callback"] for row in rows]
+        if draft_buttons:
+            return [[b for b in row if not spaces.payload(b).startswith("d:")] for row in rows]
+        return [[b for b in row if spaces.payload(b) != "m:admin"] for row in rows]
+
+    def _edited_attachments(self, body, draft_buttons, replacement, private_uid, remove_payload):
+        atts = []
+        shortcut_rows = []
+        source_rows = []
+        removed = False
+        for att in body.get("attachments") or []:
+            kind, payload = att["type"], att["payload"]
+            if kind == "inline_keyboard":
+                if replacement is not None:
+                    source_rows += [[b for b in row if spaces.payload(b).startswith("d:source:")]
+                                    for row in payload["buttons"]]
+                    shortcut_rows += [[b for b in row if spaces.payload(b) in ("m:admin", "m:pending:all")]
+                                      for row in payload["buttons"]]
+                    continue
+                rows = self._filter_buttons(payload["buttons"], draft_buttons, private_uid, remove_payload)
+                removed = removed or rows != payload["buttons"]
+                rows = [row for row in rows if row]
+                if rows:
+                    atts.append({"type": kind, "payload": {"buttons": rows}})
+            elif kind in ("image", "video"):
+                atts.append({"type": kind, "payload": {"token": payload["token"]}})
+            else:
+                return None, False  # не теряем незнакомые вложения при замене клавиатуры
+        if replacement is not None:
+            rows = ([row for row in source_rows if row]
+                    + spaces.namespace(replacement, getattr(self, "workspace_id", None))
+                    + [row for row in shortcut_rows if row])
+            if rows:
+                atts.append({"type": "inline_keyboard", "payload": {"buttons": rows}})
+        return atts, removed
+
     async def _edit_buttons(self, prev, draft_buttons=False, replacement=None, use_cache=True, *,
                             private_uid=None, remove_payload=None):
         """Правит клавиатуру сообщения с сохранением текста и вложений.
@@ -391,44 +461,11 @@ class Max(core.Adapter):
                     if (recipient.get("chat_type") != "dialog" or str(recipient.get("user_id")) != str(private_uid)
                             or body.get("mid") != prev["mid"]):
                         return True
-            atts = []
-            shortcut_rows = []
-            source_rows = []
-            removed = False
-            for att in body.get("attachments") or []:
-                kind, payload = att["type"], att["payload"]
-                if kind == "inline_keyboard":
-                    if replacement is not None:
-                        source_rows += [[b for b in row if spaces.payload(b).startswith("d:source:")]
-                                        for row in payload["buttons"]]
-                        shortcut_rows += [[b for b in row if spaces.payload(b) in ("m:admin", "m:pending:all")]
-                                          for row in payload["buttons"]]
-                        continue
-                    if remove_payload is not None:
-                        rows = [[b for b in row if b.get("type") != "callback" or b.get("payload") != remove_payload]
-                                for row in payload["buttons"]]
-                        removed = removed or rows != payload["buttons"]
-                    elif private_uid is not None:
-                        rows = [[b for b in row if b.get("type") != "callback"] for row in payload["buttons"]]
-                        removed = removed or rows != payload["buttons"]
-                    else:
-                        rows = [[b for b in row if (not spaces.payload(b).startswith("d:") if draft_buttons
-                                                   else spaces.payload(b) != "m:admin")] for row in payload["buttons"]]
-                    rows = [row for row in rows if row]
-                    if rows:
-                        atts.append({"type": kind, "payload": {"buttons": rows}})
-                elif kind in ("image", "video"):
-                    atts.append({"type": kind, "payload": {"token": payload["token"]}})
-                else:
-                    return  # неизвестное вложение не удаляем при замене клавиатуры
+            atts, removed = self._edited_attachments(body, draft_buttons, replacement, private_uid, remove_payload)
+            if atts is None:
+                return
             if private_uid is not None and not removed:
                 return True
-            if replacement is not None:
-                rows = ([row for row in source_rows if row]
-                        + spaces.namespace(replacement, getattr(self, "workspace_id", None))
-                        + [row for row in shortcut_rows if row])
-                if rows:
-                    atts.append({"type": "inline_keyboard", "payload": {"buttons": rows}})
             edit: dict[str, Any] = {"attachments": atts}
             if not body.get("markup"):
                 edit["text"] = body.get("text") or ""
@@ -566,6 +603,28 @@ class Max(core.Adapter):
         async with lock:
             await self._drain_ui_cleanup(limit, review_mids)
 
+    async def _cleanup_review_card(self, op, mid, uid, attempts, review_deadline):
+        loop = asyncio.get_running_loop()
+        try:
+            async with asyncio.timeout_at(min(review_deadline, loop.time() + REVIEW_CLEANUP_TIMEOUT)):
+                if op == "delete_review":
+                    ok = await self._delete_review_card(mid, uid)
+                elif op == "hide_review":
+                    ok = await self._hide_review_card(mid, uid, last_attempt=attempts >= REVIEW_CLEANUP_ATTEMPTS)
+                else:
+                    ok = await self._strip_admin_button({"mid": mid}, draft_buttons=True, queue_on_fail=False)
+        except TimeoutError:
+            ok = False
+        if op == "delete_review" and (ok is None or (not ok and attempts >= REVIEW_CLEANUP_ATTEMPTS)):
+            ok = self._fallback_review_cleanup(mid)
+        elif op == "strip_review" and not ok and attempts >= REVIEW_CLEANUP_ATTEMPTS:
+            log.warning("MAX не позволил убрать кнопки устаревшей карточки %s", mid)
+            ok = True
+        elif op == "hide_review" and not ok and attempts >= REVIEW_CLEANUP_ATTEMPTS:
+            log.warning("MAX не позволил скрыть карточку %s", mid)
+            ok = True  # leave its tracking intact so the administrator can try again
+        return ok
+
     async def _drain_ui_cleanup(self, limit, review_mids):
         now = time.time()
         loop = asyncio.get_running_loop()
@@ -586,24 +645,10 @@ class Max(core.Adapter):
             elif op in ("delete_review", "strip_review", "hide_review"):
                 if loop.time() >= review_deadline:
                     continue
-                try:
-                    async with asyncio.timeout_at(min(review_deadline, loop.time() + REVIEW_CLEANUP_TIMEOUT)):
-                        if op == "delete_review":
-                            ok = await self._delete_review_card(mid, uid)
-                        elif op == "hide_review":
-                            ok = await self._hide_review_card(mid, uid, last_attempt=attempts >= REVIEW_CLEANUP_ATTEMPTS)
-                        else:
-                            ok = await self._strip_admin_button({"mid": mid}, draft_buttons=True, queue_on_fail=False)
-                except TimeoutError:
-                    ok = False
-                if op == "delete_review" and (ok is None or (not ok and attempts >= REVIEW_CLEANUP_ATTEMPTS)):
-                    ok = self._fallback_review_cleanup(mid)
-                elif op == "strip_review" and not ok and attempts >= REVIEW_CLEANUP_ATTEMPTS:
-                    log.warning("MAX не позволил убрать кнопки устаревшей карточки %s", mid)
-                    ok = True
-                elif op == "hide_review" and not ok and attempts >= REVIEW_CLEANUP_ATTEMPTS:
-                    log.warning("MAX не позволил скрыть карточку %s", mid)
-                    ok = True  # leave its tracking intact so the administrator can try again
+                ok = await self._cleanup_review_card(op, mid, uid, attempts, review_deadline)
+            elif op == "forget_notice":
+                core.db.execute("DELETE FROM max_notices WHERE mid=?", (mid,))
+                ok = True
             elif op == "strip_participant":
                 ok = await self._strip_participant_menu(mid, uid)
                 if not ok and attempts >= REVIEW_CLEANUP_ATTEMPTS:
@@ -662,12 +707,7 @@ class Max(core.Adapter):
                 return await self._send_inner(target, post, photo, buttons, silent, video, media, admin_menu, preflight)
         return await self._send_inner(target, post, photo, buttons, silent, video, media, admin_menu, preflight)
 
-    async def _send_inner(self, target, post, photo=None, buttons=None, silent=False, video=None, media=None, admin_menu=True,
-                          preflight=None):
-        target = {k: _id(v) for k, v in target.items()}  # user_id/chat_id — числами
-        if preflight is not None:
-            preflight()
-        with_admin = bool(admin_menu and "user_id" in target and core.is_admin(self, target["user_id"]))
+    def _prepare_keyboard(self, target, buttons, with_admin):
         base_buttons = [[dict(button) for button in row] for row in (buttons or [])]  # без кнопки админа: нужны, чтобы потом её убрать
         if "user_id" in target:
             issued = []
@@ -693,20 +733,91 @@ class Max(core.Adapter):
             # Не меняем переданную клавиатуру: она может использоваться для других получателей.
             menu_payload = "w:0:m:admin" if spaces.global_admin(target["user_id"]) else "m:admin"
             buttons.append([{"type": "callback", "text": "⚙️ Меню админа", "payload": menu_payload}])
+        return base_buttons, buttons
+
+    async def _upload_items(self, items, *, force=False):
         attachments = []
-        upload_items = media or ([{"type": "video", "path": video}] if video else [{"type": "image", "path": photo}] if photo else [])
         try:
-            if media:
-                for item in media:
-                    attachments.append({"type": item["type"], "payload": {"token": await self._cached_upload(item["path"], item["type"])}})
-            elif video:  # само видео; картинка-превью из кадров здесь не нужна
-                attachments.append({"type": "video", "payload": {"token": await self._cached_upload(video, "video")}})
-            elif photo:
-                attachments.append({"type": "image", "payload": {"token": await self._cached_upload(photo, "image")}})
+            for item in items:
+                token = await self._cached_upload(item["path"], item["type"], force=force)
+                attachments.append({"type": item["type"], "payload": {"token": token}})
         except Exception as exc:
-            # No POST /messages has happened yet: publication retry is definitely safe.
+            # No message was accepted before this upload (including a rejected token).
             setattr(exc, "max_not_sent", True)
             raise
+        return attachments
+
+    async def _post_message(self, target, body, upload_items, has_video, preflight):
+        tries, pause = (30, 2.0) if has_video else (6, 1.5)
+        refreshed = False
+        for i in range(tries):  # MAX отвечает "attachment.not.ready", пока вложение обрабатывается
+            try:
+                if preflight is not None:
+                    preflight()
+                resp = await self.call("POST", "/messages", params=target, json=body, _preflight=preflight)
+                return resp
+            except httpx.HTTPStatusError as e:
+                if i == tries - 1:
+                    raise
+                if "not.ready" in e.response.text:
+                    await asyncio.sleep(min(pause * (1.6 ** i), 15.0))
+                    continue
+                if (refreshed or not upload_items or e.response.status_code not in (400, 404, 422)
+                        or "attachment" not in e.response.text.lower()):
+                    raise
+                refreshed = True
+                body["attachments"][:len(upload_items)] = await self._upload_items(upload_items, force=True)
+
+    @staticmethod
+    def _remember_draft_buttons(mid, base_buttons, attachments):
+        if not mid:
+            return
+        for row in base_buttons:
+            for button in row:
+                parts = str(button.get("payload", "")).split(":")
+                if len(parts) == 4 and parts[0] == "d" and parts[2].isdigit() and parts[3].isdigit():
+                    did, attempt = int(parts[2]), int(parts[3])
+                    core.db.execute("INSERT OR REPLACE INTO max_draft_ui VALUES(?,?,?)", (mid, did, attempt))
+                    current = core.get(did)
+                    if current and current["status"] == "pending" and current["attempts"] == attempt:
+                        core.db.execute("INSERT OR REPLACE INTO max_button_cache VALUES(?,?)", (mid, json.dumps(attachments, ensure_ascii=False)))
+                    core.db.commit()
+
+    async def _after_private_message(self, uid, mid, post, with_admin):
+        prev = self._ui(uid)["btn"]
+        current = prev
+        if not with_admin:
+            current = None
+        elif mid:
+            current = {"mid": mid}
+        if current != prev:
+            self._ui_set(uid, btn=current)
+        if prev and prev.get("mid") and (not current or prev["mid"] != current["mid"]):
+            await self._strip_admin_button(prev)
+        if not mid:
+            return
+        uid = str(uid)
+        core.db.execute("UPDATE max_notices SET remaining=remaining-1 WHERE uid=?", (uid,))
+        core.db.commit()
+        for notice in core.db.execute("SELECT mid FROM max_notices WHERE uid=? AND remaining<=0", (uid,)).fetchall():
+            if await self._delete(notice["mid"], uid):
+                core.db.execute("DELETE FROM max_notices WHERE mid=?", (notice["mid"],))
+                core.db.commit()
+        if post == core.STALE_DRAFT_NOTICE:
+            core.db.execute("INSERT OR REPLACE INTO max_notices(mid,uid,remaining) VALUES(?,?,3)", (mid, uid))
+            self._queue_ui_cleanup("forget_notice", mid, delay=storage.QUEUE_HISTORY_TTL)
+
+    async def _send_inner(self, target, post, photo=None, buttons=None, silent=False, video=None, media=None, admin_menu=True,
+                          preflight=None):
+        target = {k: _id(v) for k, v in target.items()}  # user_id/chat_id — числами
+        if preflight is not None:
+            preflight()
+        with_admin = bool(admin_menu and "user_id" in target and core.is_admin(self, target["user_id"]))
+        base_buttons, buttons = self._prepare_keyboard(target, buttons, with_admin)
+        upload_items = media or []
+        if not media and (video or photo):
+            upload_items = [{"type": "video" if video else "image", "path": video or photo}]
+        attachments = await self._upload_items(upload_items)
         if buttons:
             attachments.append({"type": "inline_keyboard", "payload": {"buttons": spaces.namespace(buttons, getattr(self, "workspace_id", None))}})
         body = {"text": post, "attachments": attachments}
@@ -714,63 +825,12 @@ class Max(core.Adapter):
             body["format"] = "html"
         if silent:
             body["notify"] = False  # без звука (по документации MAX; с реальным токеном не проверено)
-        tries, pause = (30, 2.0) if video or any(i["type"] == "video" for i in (media or [])) else (6, 1.5)  # видео MAX обрабатывает дольше картинки
-        refreshed = False
-        for i in range(tries):  # MAX отвечает "attachment.not.ready", пока вложение обрабатывается
-            try:
-                if preflight is not None:
-                    preflight()
-                resp = await self.call("POST", "/messages", params=target, json=body, _preflight=preflight)
-                break
-            except httpx.HTTPStatusError as e:
-                if "not.ready" in e.response.text and i < tries - 1:
-                    await asyncio.sleep(min(pause * (1.6 ** i), 15.0))
-                    continue
-                if not refreshed and i < tries - 1 and e.response.status_code in (400, 404, 422) and "attachment" in e.response.text.lower() and "not.ready" not in e.response.text and upload_items:
-                    refreshed = True
-                    try:
-                        for index, item in enumerate(upload_items):
-                            attachments[index]["payload"]["token"] = await self._cached_upload(item["path"], item["type"], force=True)
-                    except Exception as exc:
-                        # The preceding POST /messages was explicitly rejected.
-                        setattr(exc, "max_not_sent", True)
-                        raise
-                    continue
-                raise
+        has_video = video or any(item["type"] == "video" for item in upload_items)
+        resp = await self._post_message(target, body, upload_items, has_video, preflight)
         mid = _mid(resp)
-        for row in base_buttons:
-            for button in row:
-                parts = str(button.get("payload", "")).split(":")
-                if mid and len(parts) == 4 and parts[0] == "d" and parts[2].isdigit() and parts[3].isdigit():
-                    did, attempt = int(parts[2]), int(parts[3])
-                    core.db.execute("INSERT OR REPLACE INTO max_draft_ui VALUES(?,?,?)", (mid, did, attempt))
-                    current = core.get(did)
-                    if current and current["status"] == "pending" and current["attempts"] == int(parts[3]):
-                        core.db.execute("INSERT OR REPLACE INTO max_button_cache VALUES(?,?)", (mid, json.dumps(attachments, ensure_ascii=False)))
-                    core.db.commit()
+        self._remember_draft_buttons(mid, base_buttons, attachments)
         if admin_menu and "user_id" in target:
-            uid = target["user_id"]
-            prev = self._ui(uid)["btn"]
-            current = prev
-            if not with_admin:
-                current = None
-            elif mid:
-                current = {"mid": mid}
-            if current != prev:
-                self._ui_set(uid, btn=current)
-            if prev and prev.get("mid") and (not current or prev["mid"] != current["mid"]):
-                await self._strip_admin_button(prev)
-        if admin_menu and mid and "user_id" in target:
-            uid = str(target["user_id"])
-            core.db.execute("UPDATE max_notices SET remaining=remaining-1 WHERE uid=?", (uid,))
-            core.db.commit()
-            for notice in core.db.execute("SELECT mid FROM max_notices WHERE uid=? AND remaining<=0", (uid,)).fetchall():
-                if await self._delete(notice["mid"], uid):
-                    core.db.execute("DELETE FROM max_notices WHERE mid=?", (notice["mid"],))
-                    core.db.commit()
-            if post.startswith("Это устаревший вариант."):
-                core.db.execute("INSERT OR REPLACE INTO max_notices VALUES(?,?,3)", (mid, uid))
-                core.db.commit()
+            await self._after_private_message(target["user_id"], mid, post, with_admin)
         return resp
 
     async def _approval_delivery_mid(self, did, attempt, uid, slot):
@@ -1132,10 +1192,8 @@ class Max(core.Adapter):
                 await self._retire_review_menus(uid, candidates, mid, deleted)
             return response
 
-    async def send_menu(self, user_id, text, rows, silent=False, preflight=None):
-        if preflight is not None:
-            preflight()
-        nav = _NAV.get()
+    @staticmethod
+    def _menu_title(nav, text):
         if spaces.INSTALLED:
             if (nav and nav.get("global_menu")) or (not spaces.active_id() and
                     (spaces.management_only() or text.startswith(("Управление ботом", "Пространство:")))):
@@ -1145,12 +1203,46 @@ class Max(core.Adapter):
                 titled = f"Пространство: {name}\n\n{text}"
             if len(titled.encode("utf-16-le")) // 2 <= 4000:
                 text = titled
+        return text
+
+    @staticmethod
+    def _screen_buttons(rows):
         buttons = None
         if rows:
             screen = secrets.token_urlsafe(6)
             buttons = [[{"type": "callback", "text": t,
                          "payload": f"{p}:{screen}" if (action := max_actions.SCREEN_ACTION.fullmatch(p)) and not action[2] else p}
                         for t, p in row] for row in rows]
+        return buttons
+
+    async def _track_menu(self, user_id, nav, resp):
+        old, new = self._ui(user_id)["menu"], _mid(resp)
+        nav["sent_menu"] = True
+        if not new:
+            return resp
+        self._ui_set(user_id, menu=new)
+        deleted = nav.setdefault("deleted_menus", set())
+        if old and old != new:
+            deleted.add(old)
+            await self._delete(old, user_id)
+        if spaces.global_admin(user_id) and not nav.get("keep_team_menu"):
+            current = spaces.CURRENT.get()
+            for space in [None, *spaces.OPEN.values()]:
+                if space is current or (space and spaces.OPEN.get(space.id) is not space):
+                    continue
+                with spaces.handling(space) if space else spaces.enter(None):
+                    stale = self._ui(user_id)["menu"]
+                    if stale and stale != new and stale not in deleted:
+                        deleted.add(stale)
+                        await self._delete(stale, user_id)
+        return resp
+
+    async def send_menu(self, user_id, text, rows, silent=False, preflight=None):
+        if preflight is not None:
+            preflight()
+        nav = _NAV.get()
+        text = self._menu_title(nav, text)
+        buttons = self._screen_buttons(rows)
         if nav is None or str(nav["uid"]) != str(user_id):  # рассылка (напоминания и т. п.): обычное сообщение
             return await self._send({"user_id": user_id}, text, None, buttons, silent=silent, preflight=preflight)
         if nav.get("inline_mid") and buttons and preflight is None:
@@ -1174,29 +1266,11 @@ class Max(core.Adapter):
             resp = await self._edit_navigation_menu(user_id, source, text, buttons, not main, preflight)
         if resp is None:
             resp = await self._send({"user_id": user_id}, text, None, buttons, silent=silent, admin_menu=not main, preflight=preflight)
-        old, new = self._ui(user_id)["menu"], _mid(resp)
-        nav["sent_menu"] = True
-        if not new:
-            return resp
-        self._ui_set(user_id, menu=new)
-        deleted = nav.setdefault("deleted_menus", set())
-        if old and old != new:
-            deleted.add(old)
-            await self._delete(old, user_id)
-        if spaces.global_admin(user_id) and not nav.get("keep_team_menu"):
-            current = spaces.CURRENT.get()
-            for space in [None, *spaces.OPEN.values()]:
-                if space is current or (space and spaces.OPEN.get(space.id) is not space):
-                    continue
-                with spaces.handling(space) if space else spaces.enter(None):
-                    stale = self._ui(user_id)["menu"]
-                    if stale and stale != new and stale not in deleted:
-                        deleted.add(stale)
-                        await self._delete(stale, user_id)
-        return resp
+        return await self._track_menu(user_id, nav, resp)
 
     # --- входящие ---
     async def run(self):
+        healthcheck.reset()
         queue = spaces.queue_db()
         saved = queue.execute("SELECT marker FROM max_poll_cursor WHERE token_hash=?", (self._rate_token,)).fetchone()
         marker = saved[0] if saved else None
@@ -1237,6 +1311,7 @@ class Max(core.Adapter):
                         queue.rollback()
                         raise
                     marker = next_marker
+                healthcheck.record_poll()
                 if core.SHUTTING_DOWN:
                     return
                 # MAX specifies at least 300 ms between polling requests. A fast
@@ -1331,112 +1406,96 @@ class Max(core.Adapter):
                               else "У вас нет доступа к этому боту.")
         return True
 
-    async def on_message(self, m: dict, source_key=None):
-        if await spaces.route_message(self, m, source_key):
-            return
-        if (m.get("recipient") or {}).get("chat_type", "dialog") != "dialog":
-            return  # отвечаем только в личке
-        sender = m.get("sender") or {}
-        if not sender.get("user_id"):
-            return
-        uid = sender["user_id"]
-        if m.get("_workspace_selection_required"):
-            return await self.notify(uid, "Прежнее пространство в архиве. Попросите администратора назначить рабочую команду.")
-        body = m.get("body") or {}
-        atts = body.get("attachments") or []
-        videos = [a for a in atts if a.get("type") == "video"]
-        images = [a for a in atts if a.get("type") == "image"]
-        media_atts = [a for a in atts if a.get("type") in ("image", "video")]
-        if media_atts:
-            waiting = m.get("_media_edit")
-            if not spaces.INSTALLED or ("_space" not in m and source_key is None):
-                waiting = waiting or core.WAITING_MEDIA.get((self.name, str(uid)))
-            if waiting:
-                if core.SHUTTING_DOWN:
-                    if source_key:
-                        raise RuntimeError("Бот перезапускается; вложения сохранены в очереди")
-                    return await self.notify(uid, "Бот перезапускается. Пришлите вложения через минуту.")
-                await core._guard(review_media.receive(self, uid, waiting, media_atts, source_key))
-                return
-        if spaces.in_management_only() and (images or videos or not core.is_global_admin(self, uid)):
-            rows = core.menu_for(self, uid) if core.is_global_admin(self, uid) else None
-            return await self.send_menu(uid, self.WORKSPACE_REQUIRED, rows)
-        quiet = core.quiet(self, uid)
-        if await self._stranger(uid, sender.get("name") or sender.get("first_name"), sender.get("username")):
-            return
-        if source_key and await core.resume_submission(self, source_key) is not None:
-            return  # готовый черновик уже есть: повтор события не создаёт ещё один
-        if not images and not videos:
-            if body.get("text"):
-                self._clear_confirmation(uid)
-                text = body["text"].strip()
-                command = text.split(maxsplit=1)[0].split("@")[0].lower() if text else ""
-                token = _NAV.set({"uid": str(uid), "sent_menu": False,
-                                  "global_menu": spaces.global_admin(uid) and not spaces.active_id(),
-                                  "keep_team_menu": command == "/status"})
-                try:
-                    if await core.on_text(self, uid, body["text"]):
-                        return
-                    if core.is_member(self, uid):
-                        rows = core.menu_for(self, uid)
-                        return await self.send_menu(uid, "Меню администратора:" if rows else core.SUBMISSION_HELP, rows)
-                finally:
-                    _NAV.reset(token)
-            return None if quiet else await self.notify(uid, "Пришлите, пожалуйста, фото или видео с описанием в подписи 📷")
+    async def _receive_media_edit(self, uid, waiting, media_atts, source_key):
+        if core.SHUTTING_DOWN:
+            if source_key:
+                raise RuntimeError("Бот перезапускается; вложения сохранены в очереди")
+            return await self.notify(uid, "Бот перезапускается. Пришлите вложения через минуту.")
+        await core._guard(review_media.receive(self, uid, waiting, media_atts, source_key))
+
+    async def _receive_text(self, uid, body, quiet):
+        if body.get("text"):
+            self._clear_confirmation(uid)
+            text = body["text"].strip()
+            command = text.split(maxsplit=1)[0].split("@")[0].lower() if text else ""
+            token = _NAV.set({"uid": str(uid), "sent_menu": False,
+                              "global_menu": spaces.global_admin(uid) and not spaces.active_id(),
+                              "keep_team_menu": command == "/status"})
+            try:
+                if await core.on_text(self, uid, body["text"]):
+                    return
+                if core.is_member(self, uid):
+                    rows = core.menu_for(self, uid)
+                    return await self.send_menu(uid, "Меню администратора:" if rows else core.SUBMISSION_HELP, rows)
+            finally:
+                _NAV.reset(token)
+        return None if quiet else await self.notify(uid, "Пришлите, пожалуйста, фото или видео с описанием в подписи 📷")
+
+    async def _submission_progress(self, uid, source_key):
+        if core.confirm_mode() == "off":
+            return None
+        if source_key:
+            row = spaces.queue_db().execute("SELECT attempts FROM max_inbox WHERE event_key=?", (source_key,)).fetchone()
+            if row and row["attempts"] > 1:
+                return None
+        progress_mid = None
+        try:
+            progress_mid = _mid(await self.notify(uid, "Принято, готовлю пост…"))
+            if progress_mid:
+                # Crash safety: штатный путь удалит сообщение сразу, а после аварии
+                # оно всё равно исчезнет позднее через durable UI cleanup.
+                self._queue_ui_cleanup("delete", progress_mid, uid, delay=1800)
+        except Exception:
+            log.warning("не удалось показать служебное сообщение о начале обработки", exc_info=True)
+        return progress_mid
+
+    async def _submit_media(self, uid, name, caption, media_atts, source_key):
+        source_opts = {"source_key": source_key} if source_key else {}
+        if len(media_atts) > 1:
+            items, total = [], 0
+            for index, att in enumerate(media_atts):
+                limit = core.MAX_VIDEO_INPUT_BYTES if att["type"] == "video" else core.MAX_PHOTO_BYTES
+                data = await max_queue.download(self, att, min(limit, core.MAX_ALBUM_BYTES - total), att["type"], source_key, index)
+                total += len(data)
+                items.append({"type": att["type"], "data": data})
+            await core.submit_album(self, str(uid), name, caption, items, **source_opts)
+        elif media_atts[0]["type"] == "video":
+            data = await max_queue.download(self, media_atts[0], core.MAX_VIDEO_INPUT_BYTES, "video", source_key, 0)
+            await core.submit(self, str(uid), name, caption, data, kind="video", filename="video.mp4", **source_opts)
+        else:
+            data = await max_queue.download(self, media_atts[0], core.MAX_PHOTO_BYTES, "image", source_key, 0)
+            await core.submit(self, str(uid), name, caption, data, **source_opts)
+
+    async def _confirm_submission(self, uid):
+        try:
+            if spaces.INSTALLED:
+                sid = spaces.active_id()
+                name = spaces.CURRENT.get().name if sid else spaces.root().name
+                await self.notify(uid, f"✅ Передано на проверку. Команда «{name}».")
+            else:
+                await self.notify(uid, "✅ Передано администратору на проверку.")
+        except Exception:
+            log.warning("не удалось подтвердить отправителю приём материала", exc_info=True)
+
+    async def _receive_material(self, uid, name, m, media_atts, source_key, quiet):
+        body = m["body"]
         if len(media_atts) > core.MAX_ALBUM_ITEMS:
             return await self.notify(uid, f"В одном посте можно отправить до {core.MAX_ALBUM_ITEMS} фото и видео. Разделите материалы.")
-        name = sender.get("name") or sender.get("first_name") or str(uid)
         if core.SHUTTING_DOWN:
             if source_key:
                 raise RuntimeError("Бот перезапускается; материал сохранён в очереди")
             return await self.notify(uid, "🔄 Бот перезапускается. Пришлите материал через минуту.")
         caption_ok = core.caption_ok(body.get("text"))
-        if videos:
+        if any(a["type"] == "video" for a in media_atts):
             version = m.get("_video_consent", "") if source_key else video_analysis.auto_version()
             caption_ok = video_analysis.accept_video(caption_ok, source_key, version)
         if not caption_ok:
             return await self.notify(uid, core.CAPTION_ASK)
-        progress_mid = None
-        if not quiet and core.confirm_mode() != "off":
-            show_progress = True
-            if source_key:
-                row = spaces.queue_db().execute("SELECT attempts FROM max_inbox WHERE event_key=?", (source_key,)).fetchone()
-                show_progress = not row or row["attempts"] <= 1
-            if show_progress:
-                try:
-                    progress_mid = _mid(await self.notify(uid, "Принято, готовлю пост…"))
-                    if progress_mid:
-                        # Crash safety: штатный путь удалит сообщение сразу, а после аварии
-                        # оно всё равно исчезнет позднее через durable UI cleanup.
-                        self._queue_ui_cleanup("delete", progress_mid, uid, delay=1800)
-                except Exception:
-                    log.warning("не удалось показать служебное сообщение о начале обработки", exc_info=True)
+        progress_mid = None if quiet else await self._submission_progress(uid, source_key)
         try:
-            source_opts = {"source_key": source_key} if source_key else {}
-            if len(media_atts) > 1:
-                items, total = [], 0
-                for index, att in enumerate(media_atts):
-                    limit = core.MAX_VIDEO_INPUT_BYTES if att["type"] == "video" else core.MAX_PHOTO_BYTES
-                    data = await max_queue.download(self, att, min(limit, core.MAX_ALBUM_BYTES - total), att["type"], source_key, index)
-                    total += len(data)
-                    items.append({"type": att["type"], "data": data})
-                await core.submit_album(self, str(uid), name, body.get("text") or "", items, **source_opts)
-            elif videos:
-                data = await max_queue.download(self, videos[0], core.MAX_VIDEO_INPUT_BYTES, "video", source_key, 0)
-                await core.submit(self, str(uid), name, body.get("text") or "", data, kind="video", filename="video.mp4", **source_opts)
-            else:
-                data = await max_queue.download(self, images[0], core.MAX_PHOTO_BYTES, "image", source_key, 0)
-                await core.submit(self, str(uid), name, body.get("text") or "", data, **source_opts)
+            await self._submit_media(uid, name, body.get("text") or "", media_atts, source_key)
             if not quiet and core.confirm_mode() != "off" and not core.is_admin(self, uid):
-                try:
-                    if spaces.INSTALLED:
-                        sid = spaces.active_id()
-                        name = spaces.CURRENT.get().name if sid else spaces.root().name
-                        await self.notify(uid, f"✅ Передано на проверку. Команда «{name}».")
-                    else:
-                        await self.notify(uid, "✅ Передано администратору на проверку.")
-                except Exception:
-                    log.warning("не удалось подтвердить отправителю приём материала", exc_info=True)
+                await self._confirm_submission(uid)
             if progress_mid:
                 await self._delete(progress_mid, uid)
         except core.RateLimited:
@@ -1462,6 +1521,39 @@ class Max(core.Adapter):
                 await core.alert(self, f"⚠️ Не удалось обработать материал от {name}: {core.err(e)}")
             else:
                 await self.notify(uid, "⚠️ Не получилось обработать материал. Попробуйте ещё раз позже.")
+
+    async def on_message(self, m: dict, source_key=None):
+        if await spaces.route_message(self, m, source_key):
+            return
+        if (m.get("recipient") or {}).get("chat_type", "dialog") != "dialog":
+            return  # отвечаем только в личке
+        sender = m.get("sender") or {}
+        if not sender.get("user_id"):
+            return
+        uid = sender["user_id"]
+        if m.get("_workspace_selection_required"):
+            return await self.notify(uid, "Прежнее пространство в архиве. Попросите администратора назначить рабочую команду.")
+        body = m.get("body") or {}
+        atts = body.get("attachments") or []
+        media_atts = [a for a in atts if a.get("type") in ("image", "video")]
+        if media_atts:
+            waiting = m.get("_media_edit")
+            if not spaces.INSTALLED or ("_space" not in m and source_key is None):
+                waiting = waiting or core.WAITING_MEDIA.get((self.name, str(uid)))
+            if waiting:
+                return await self._receive_media_edit(uid, waiting, media_atts, source_key)
+        if spaces.in_management_only() and (media_atts or not core.is_global_admin(self, uid)):
+            rows = core.menu_for(self, uid) if core.is_global_admin(self, uid) else None
+            return await self.send_menu(uid, self.WORKSPACE_REQUIRED, rows)
+        quiet = core.quiet(self, uid)
+        if await self._stranger(uid, sender.get("name") or sender.get("first_name"), sender.get("username")):
+            return
+        if source_key and await core.resume_submission(self, source_key) is not None:
+            return  # готовый черновик уже есть: повтор события не создаёт ещё один
+        if not media_atts:
+            return await self._receive_text(uid, body, quiet)
+        name = sender.get("name") or sender.get("first_name") or str(uid)
+        return await self._receive_material(uid, name, m, media_atts, source_key, quiet)
 
     async def _download(self, att: dict, limit: int, what: str) -> bytes:
         started = time.monotonic()
@@ -1492,12 +1584,19 @@ class Max(core.Adapter):
                     await asyncio.sleep(1.5)
         if not links:
             raise RuntimeError(f"MAX не передал ссылку для скачивания {what}")
-        async with httpx.AsyncClient(timeout=300, follow_redirects=what == "video", max_redirects=5) as client:
+        # Keep time for a second rendition when the first CDN link stops responding.
+        timeout = httpx.Timeout(300, connect=15, read=60) if len(links) > 1 else 300
+        async with (asyncio.timeout(300),
+                    httpx.AsyncClient(timeout=timeout, follow_redirects=what == "video", max_redirects=5) as client):
             for url in links[:-1]:
                 try:
                     return await self._download_bytes(client, url, limit)
-                except core.BadImage:
-                    continue  # this rendition is too large; try the next quality
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code not in (404, 408, 410, 500, 502, 503, 504):
+                        raise
+                    log.info("MAX: вариант видео недоступен (HTTP %s), пробуем следующее качество", exc.response.status_code)
+                except (core.BadImage, httpx.TimeoutException, httpx.ReadError) as exc:
+                    log.info("MAX: вариант видео недоступен (%s), пробуем следующее качество", type(exc).__name__)
             return await self._download_bytes(client, links[-1], limit)
 
     @staticmethod
@@ -1533,22 +1632,19 @@ class Max(core.Adapter):
                     if core.is_member(self, uid) else "⛔ У вас нет прав.")
         await self.notify(uid, text)
 
-    async def on_callback(self, cb: dict):
-        uid = cb["user"]["user_id"]
-        payload = cb.get("payload")
+    async def _accept_callback(self, cb, uid, payload, pressed):
         if isinstance(payload, str) and payload.startswith("d:source:"):
             await self.answer_callback(cb, notification=None)
-            return
+            return None
         if isinstance(payload, str) and payload and not core.is_admin(self, uid):
             await self.reject_participant_callback(cb)
-            return
-        pressed = ((cb.get("message") or {}).get("body") or {}).get("mid")
+            return None
         if isinstance(payload, str) and (hide := re.fullmatch(r"d:hide:([0-9]{1,19}):([0-9]{1,19})", payload)):
             await self.answer_callback(cb, notification=None)
             hidden_did, hidden_attempt = map(int, hide.groups())
             if max(hidden_did, hidden_attempt) <= 2**63 - 1:
                 await self._hide_review(uid, hidden_did, hidden_attempt, pressed)
-            return
+            return None
         original_payload = cb.get("_button_payload", payload)
         payload, key = max_actions.screen_action(uid, payload, pressed)
         if key:
@@ -1557,19 +1653,15 @@ class Max(core.Adapter):
             core.db.commit()
             if not inserted:
                 await self.answer_callback(cb, notification=None)
-                return
+                return None
         await self.answer_callback(cb)
         if key and pressed:
             await self._hide_consumed_button(pressed, uid, original_payload)
         if not isinstance(payload, str):
-            return  # payload не обязателен в официальной схеме Callback
-        review_inbox = spaces.is_review_inbox(payload)
-        act = payload.split(":", 2)[1] if ":" in payload else ""
-        model_menu = payload.startswith("m:") and comparison.is_menu_action(act)
-        if payload.startswith("d:"):
-            spaces.clear_review_confirmation(uid)
-        if not review_inbox and not model_menu:
-            comparison.picker_state().pop((self.name, str(uid)), None)
+            return None  # payload не обязателен в официальной схеме Callback
+        return payload
+
+    async def _consume_confirmation(self, uid, payload, review_inbox):
         expected_channels = None
         closure_snapshot = None
         if not review_inbox and not payload.startswith(("m:proleok:", "m:pdelok:")):
@@ -1579,19 +1671,22 @@ class Max(core.Adapter):
             pending = self._confirmations().get((self.name, str(uid)), ())
             if len(parts) != 5 or payload not in pending:
                 await self.notify(uid, "Это подтверждение больше не действует. Откройте пост и подтвердите действие заново.")
-                return
+                return None
             if parts[1] in ("okyes", "okforce"):
                 expected_channels = dialog_state.PendingMap(core.db, "confirmation_channels").get((self.name, str(uid)), {}).get(payload)
                 if expected_channels is None:
                     self._clear_confirmation(uid)
                     await self.notify(uid, "Откройте новое подтверждение публикации: прежнее не содержит получателей.")
-                    return
+                    return None
             elif parts[1] == "pubcloseyes":
                 closure_snapshot = dialog_state.PendingMap(core.db, "confirmation_channels").get((self.name, str(uid)), {}).get(payload)
             self._clear_confirmation(uid)  # consume before the first await/mutation
             payload = ":".join(parts[:4])
         elif not review_inbox:
             self._clear_confirmation(uid)  # cancellation or another menu supersedes the prompt
+        return payload, expected_channels, closure_snapshot
+
+    def _callback_navigation(self, uid, pressed, payload, review_inbox, model_menu, act):
         from services.menus import COMMON_RULE_ACTIONS, MANAGEMENT_ACTIONS
 
         global_menu = spaces.global_admin(uid) and not spaces.active_id() and (
@@ -1611,43 +1706,71 @@ class Max(core.Adapter):
             ctx["media_panel"] = bool(review_media.PANEL_ACTION.fullmatch(parts[1]))
             if ctx["media_panel"] or parts[1] in ("redo", "change", "length", "back"):
                 ctx["inline_mid"] = pressed
+        return ctx
+
+    async def _dispatch_callback(self, cb, uid, payload):
+        if payload.startswith("m:"):  # кнопки меню
+            text, rows = await core.on_menu(self, uid, payload)
+            if cb.get("_draft_input_cancelled"):
+                text += "\n\nВвод для поста в другой команде отменён. Черновик сохранён."
+            await self.send_menu(uid, text, rows)
+            return None
+        _, action, did, attempt = payload.split(":")
+        _, text = await core.on_action(self, uid, action, int(did), int(attempt))
+        if text and (rows := core.input_rows(self, uid)):
+            await self.send_menu(uid, text, rows)
+            return None
+        return text
+
+    async def _retire_callback_menu(self, uid, payload, pressed, ctx):
+        # Прошлый шаг не должен висеть. Пост на согласование (кнопки d:) не трогаем: удаляем только сообщения-меню.
+        if pressed and pressed != ctx.get("deleted") and pressed not in ctx.get("deleted_menus", ()):
+            tracked = self._ui(uid)["menu"]
+            if payload.startswith("m:"):
+                if not ctx["review_inbox"] and payload != "m:admin" and pressed != tracked:
+                    await self._delete(pressed, uid)  # старое меню вне учёта (например, от прошлой версии бота)
+            elif pressed == tracked and not ctx["sent_menu"]:
+                await self._delete(pressed, uid)  # подтверждение или подменю закрыто нажатием без нового меню
+                self._ui_set(uid, menu=None)
+
+    async def on_callback(self, cb: dict):
+        uid = cb["user"]["user_id"]
+        pressed = ((cb.get("message") or {}).get("body") or {}).get("mid")
+        payload = await self._accept_callback(cb, uid, cb.get("payload"), pressed)
+        if payload is None:
+            return
+        review_inbox = spaces.is_review_inbox(payload)
+        act = payload.split(":", 2)[1] if ":" in payload else ""
+        model_menu = payload.startswith("m:") and comparison.is_menu_action(act)
+        if payload.startswith("d:"):
+            spaces.clear_review_confirmation(uid)
+        if not review_inbox and not model_menu:
+            comparison.picker_state().pop((self.name, str(uid)), None)
+        confirmation = await self._consume_confirmation(uid, payload, review_inbox)
+        if confirmation is None:
+            return
+        payload, expected_channels, closure_snapshot = confirmation
+        ctx = self._callback_navigation(uid, pressed, payload, review_inbox, model_menu, act)
         token = _NAV.set(ctx)
         channel_token = publication.EXPECTED_CHANNELS.set(expected_channels)
         closure_token = publication.CLOSURE_SNAPSHOT.set(closure_snapshot)
-        if pressed and pressed == self._ui(uid)["menu"] and payload.startswith("d:") and not ctx.get("inline_mid"):
-            await self._delete(pressed, uid)
-            self._ui_set(uid, menu=None)
-            ctx["deleted"] = pressed
-        ok = True
         try:
-            if payload.startswith("m:"):  # кнопки меню
-                text, rows = await core.on_menu(self, uid, payload)
-                if cb.get("_draft_input_cancelled"):
-                    text += "\n\nВвод для поста в другой команде отменён. Черновик сохранён."
-                await self.send_menu(uid, text, rows)
-                text = None
-            else:
-                _, action, did, attempt = payload.split(":")
-                _, text = await core.on_action(self, uid, action, int(did), int(attempt))
-                if text and (rows := core.input_rows(self, uid)):
-                    await self.send_menu(uid, text, rows)
-                    text = None
+            if pressed and pressed == self._ui(uid)["menu"] and payload.startswith("d:") and not ctx.get("inline_mid"):
+                await self._delete(pressed, uid)
+                self._ui_set(uid, menu=None)
+                ctx["deleted"] = pressed
+            text = await self._dispatch_callback(cb, uid, payload)
         except Exception as e:
-            ok = False
             log.exception("callback failed")
             text = f"⚠️ Ошибка: {core.err(e)}"
+            ok = False
+        else:
+            ok = True
         finally:
             _NAV.reset(token)
             publication.EXPECTED_CHANNELS.reset(channel_token)
             publication.CLOSURE_SNAPSHOT.reset(closure_token)
         if text:
             await self.notify(uid, text)
-        # Прошлый шаг не должен висеть. Пост на согласование (кнопки d:) не трогаем: удаляем только сообщения-меню.
-        if ok and pressed and pressed != ctx.get("deleted") and pressed not in ctx.get("deleted_menus", ()):
-            tracked = self._ui(uid)["menu"]
-            if payload.startswith("m:"):
-                if not review_inbox and payload != "m:admin" and pressed != tracked:
-                    await self._delete(pressed, uid)  # старое меню вне учёта (например, от прошлой версии бота)
-            elif pressed == tracked and not ctx["sent_menu"]:
-                await self._delete(pressed, uid)  # подтверждение или подменю закрыто нажатием без нового меню
-                self._ui_set(uid, menu=None)
+        if ok:
+            await self._retire_callback_menu(uid, payload, pressed, ctx)

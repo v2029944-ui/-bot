@@ -255,7 +255,7 @@ def _env(monkeypatch, **kw):
     for k in ("TG_TOKEN", "TG_CHANNEL", "MAX_TOKEN", "MAX_CHANNEL", "MAX_APPROVERS", "TG_APPROVERS", "APPROVAL_PLATFORM",
               "TG_MODE"):
         monkeypatch.delenv(k, raising=False)
-    base = {"LLM_API_KEY": "k", "LLM_BASE_URL": "http://x", "STARTUP_NOTIFY": "0"}
+    base = {"LLM_API_KEY": "k", "LLM_BASE_URL": "https://llm.example/v1", "STARTUP_NOTIFY": "0"}
     for k, v in {**base, **kw}.items():
         monkeypatch.setenv(k, v)
     monkeypatch.setattr(core, "PROVIDER", "openai")

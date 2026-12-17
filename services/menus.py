@@ -25,6 +25,7 @@ MANAGEMENT_ACTIONS = {
 }
 COMMON_RULE_ACTIONS = {"common_rules", "common_rules_set", "common_rule_set", "common_add", "common_del",
                        "common_prompt", "common_prompt_edit", "common_prompt_set"}
+_PEOPLE_CONFIRM_ACTIONS = {"proleok", "pdelok"}
 PENDING_PAGE_SIZE = 8
 
 
@@ -232,6 +233,44 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
     act = parts[1] if len(parts) > 1 else "menu"
     if act not in video_analysis.MODE_ACTIONS and core.is_global_admin(adapter, uid):
         dialog_state.PendingMap(core.db, "video_auto_confirm").pop((adapter.name, uid), None)
+
+    shortcut = _menu_shortcut(adapter, uid, act, parts)
+    if shortcut is not None:
+        return shortcut
+    common = act in COMMON_RULE_ACTIONS
+    models = comparison.is_menu_action(act)
+    denied = _menu_restriction(adapter, uid, act, payload, common=common, models=models)
+    if denied is not None:
+        return denied
+    if payload == "m:check_llm":
+        if not core.can_status(adapter, uid):
+            return "⛔ Проверка нейросети доступна администратору.", None
+        return await monitoring.check_llm(), None
+
+    # Подтверждения должны прочитать сохранённую форму до очистки ввода.
+    if act == "space_save":
+        return await spaces.settings_menu(adapter, uid, payload, parts)
+    if act == "space_apply":
+        return await spaces.lifecycle_menu(adapter, uid, payload, parts)
+    if not models:
+        comparison.picker_state().pop((adapter.name, uid), None)
+    clear_input(adapter, uid, include_root=True)
+    if act not in _PEOPLE_CONFIRM_ACTIONS:
+        dialog_state.PendingMap(core.db, "people_confirmation").pop((adapter.name, uid), None)
+
+    if act in core.PEOPLE_ACTS:
+        return await _people_action(adapter, uid, act, parts, payload)
+    if common or act in ("post_settings", "rules", "rules_set", "rule_set", "del", "add"):
+        return _rules_menu(adapter, uid, act.removeprefix("common_"), parts, common)
+    if models:
+        return await _model_menu(adapter, uid, parts, payload)
+    if act.startswith("footer"):
+        return _footer_menu(adapter, uid, parts)
+    return await _navigation_menu(adapter, uid, act, parts, payload)
+
+
+def _menu_shortcut(adapter, uid, act, parts):
+    """Переходы, сохраняющие незавершённый ввод, включая старые кнопки."""
     if act in ("root_mode", "root_workspace"):
         if not spaces.INSTALLED or not core.is_global_admin(adapter, uid):
             return core.SUBMISSION_HELP, None
@@ -249,8 +288,10 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
         if not core.is_admin(adapter, uid):
             return core.SUBMISSION_HELP, None
         return "Уведомления приходят сразу со звуком.", core.menu_for(adapter, uid)
-    common = act in COMMON_RULE_ACTIONS
-    models = comparison.is_menu_action(act)
+    return None
+
+
+def _menu_restriction(adapter, uid, act, payload, *, common, models):
     if common and (not spaces.INSTALLED or not core.is_global_admin(adapter, uid)):
         return "⛔ Общие правила меняет только главный администратор из панели управления.", None
     if models:
@@ -264,43 +305,71 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
             return "Откройте рабочее пространство или попросите администратора добавить вас в команду.", None
         if (act not in MANAGEMENT_ACTIONS and not common and not models) or payload == "m:status:workspace":
             return "Выберите команду в «Команды и люди».", core.menu_for(adapter, uid)
-    if payload == "m:check_llm":
-        if not core.can_status(adapter, uid):
-            return "⛔ Проверка нейросети доступна администратору.", None
-        return await monitoring.check_llm(), None
-    if common:
-        act = act.removeprefix("common_")
-    if act == "space_save":
-        return await spaces.settings_menu(adapter, uid, payload, parts)
-    if act == "space_apply":
-        return await spaces.lifecycle_menu(adapter, uid, payload, parts)
-    if not models:
-        comparison.picker_state().pop((adapter.name, uid), None)
-    clear_input(adapter, uid, include_root=True)
-    confirmation = dialog_state.PendingMap(core.db, "people_confirmation")
-    key = (adapter.name, uid)
-    if len(parts) > 1 and parts[1] in ("proleok", "pdelok"):
-        if not core.is_admin(adapter, uid):
-            return "⛔ Людей добавляет только администратор.", None
-        saved = confirmation.pop(key, None)
+    return None
+
+
+async def _people_action(adapter, uid, act, parts, payload):
+    if act in ("upd", "updgo"):
+        if spaces.active_id():
+            return "Эта операция доступна главному администратору в основном пространстве.", None
+        if not core.is_global_admin(adapter, uid):
+            return "⛔ Обновление запускает только администратор из MAX_ADMINS (главный).", None
+    if not core.is_admin(adapter, uid):
+        return "⛔ Людей добавляет только администратор.", None
+    if act in _PEOPLE_CONFIRM_ACTIONS:
+        saved = dialog_state.PendingMap(core.db, "people_confirmation").pop((adapter.name, uid), None)
+        if act == "proleok" and len(parts) == 5:
+            target = parts[3]
+        elif act == "pdelok" and len(parts) == 4:
+            target = parts[2]
+        else:
+            target = ""
         expected = saved.get("payload") if isinstance(saved, dict) else None
-        target = parts[3] if parts[1] == "proleok" and len(parts) == 5 else parts[2] if parts[1] == "pdelok" and len(parts) == 4 else ""
         person = core._person(adapter, target)
         revision = [person["role"], person["created"]] if person else None
         if payload != expected or revision != (saved or {}).get("revision"):
             return "Это подтверждение больше не действует. Откройте человека и подтвердите действие заново.", None
         parts = parts[:-1]
-    else:
-        confirmation.pop(key, None)
-    if act in SERVICE_ACTIONS:
-        return _service_menu(adapter, uid, parts)
-    if act == "channels":
-        return await spaces.channels_menu(adapter, uid, parts)
-    if act in ("post_settings", "rules", "rules_set", "rule_set", "del", "add") and not core.is_admin(adapter, uid):
+    return await core.people_menu(adapter, act, parts, uid)
+
+
+def _rules_menu(adapter, uid, act, parts, common):
+    if common and act in ("prompt", "prompt_edit", "prompt_set"):
+        return _prompt_menu(adapter, uid, act, parts[2:])
+    if not core.is_admin(adapter, uid):
         return "⛔ Настройки меняет только администратор.", None
     if act == "post_settings":
         return "Настройки постов", [[("📝 Правила стиля", "m:rules")],
                                     [("🔗 Ссылка в постах", "m:footer")]]
+    if act == "rules":
+        return rules_view(_menu_page(parts[2:]), common=common)
+    if act in ("rules_set", "rule_set"):
+        return _set_rule(act, parts, common)
+    if act == "del" and _valid_numbers(parts[2:3], 1):
+        table = editor_rules.table(common)
+
+        def remove():
+            core.db.execute(f"DELETE FROM {table} WHERE id=?", (int(parts[2]),))
+            return "removed"
+
+        command_context.mutate("rule_delete_button", remove)
+        return rules_view(_menu_page(parts[3:]), common=common)
+    if act == "add":
+        core.WAITING_RULE.add((adapter.name, uid), "common" if common else True)
+        prompt = "Напишите общее правило для всех пространств." if common else "Напишите текст нового правила одним сообщением."
+        return "✏️ " + prompt, input_rows(adapter, uid)
+    return "Выберите действие:", core.menu_for(adapter, uid)
+
+
+def _menu_page(args):
+    return int(args[0]) if len(args) == 1 and args[0].isdecimal() and len(args[0]) < 8 else 0
+
+
+async def _navigation_menu(adapter, uid, act, parts, payload):
+    if act in SERVICE_ACTIONS:
+        return _service_menu(adapter, uid, parts)
+    if act == "channels":
+        return await spaces.channels_menu(adapter, uid, parts)
     if act in ("member", "space_member", "inv", "invn"):  # старые кнопки ведут в действующее добавление
         if not core.is_admin(adapter, uid):
             return "⛔ Людей добавляет только администратор пространства.", None
@@ -317,16 +386,7 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
             spaces.select_for_user(uid, 0)
             spaces.WAITING_CREATE.add(uid)
             return spaces.INPUT_HELP, input_rows(adapter, uid)
-        page = int(parts[2]) if len(parts) == 3 and parts[2].isdigit() and len(parts[2]) < 8 else 0
-        return spaces.view(page)
-    if spaces.active_id() and act in ("upd", "updgo"):
-        return "Эта операция доступна главному администратору в основном пространстве.", None
-    if act in ("upd", "updgo") and not core.is_global_admin(adapter, uid):
-        return "⛔ Обновление запускает только администратор из MAX_ADMINS (главный).", None
-    if models:
-        return await _model_menu(adapter, uid, parts, payload)
-    if act.startswith("footer"):
-        return _footer_menu(adapter, uid, parts)
+        return spaces.view(_menu_page(parts[2:]))
     if act in ("admin", "menu"):
         if spaces.INSTALLED and core.is_global_admin(adapter, uid):
             return "Управление ботом", core.menu_for(adapter, uid)
@@ -336,35 +396,11 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
     if act == "pending":
         if not core.is_admin(adapter, uid):
             return "⛔ Посты проверяет и публикует администратор. Присылайте фото или видео с подписью.", None
-        page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() and len(parts[2]) < 8 else 0
-        return core.pending_view(adapter, page, uid)
+        return core.pending_view(adapter, _menu_page(parts[2:3]), uid)
     if act in ("inbox", "inretry"):
         return _inbox_menu(adapter, uid, parts)
-    if act == "rules":
-        page = int(parts[2]) if len(parts) == 3 and parts[2].isdigit() and len(parts[2]) < 8 else 0
-        return rules_view(page, common=common)
-    if common and act in ("prompt", "prompt_edit", "prompt_set"):
-        return _prompt_menu(adapter, uid, act, parts[2:])
-    if act in ("rules_set", "rule_set"):
-        return _set_rule(act, parts, common)
-    if act == "del" and len(parts) > 2 and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) <= 18:
-        table = editor_rules.table(common)
-        def remove():
-            core.db.execute(f"DELETE FROM {table} WHERE id=?", (int(parts[2]),))
-            return "removed"
-        command_context.mutate("rule_delete_button", remove)
-        page = int(parts[3]) if len(parts) == 4 and parts[3].isdigit() and len(parts[3]) < 8 else 0
-        return rules_view(page, common=common)
     if act == "status":
         return await status_view(adapter, uid, workspace=payload == "m:status:workspace")
-    if act in core.PEOPLE_ACTS:
-        if not core.is_admin(adapter, uid):
-            return "⛔ Людей добавляет только администратор.", None
-        return await core.people_menu(adapter, act, parts, uid)
-    if act == "add":
-        core.WAITING_RULE.add((adapter.name, uid), "common" if common else True)
-        prompt = "Напишите общее правило для всех пространств." if common else "Напишите текст нового правила одним сообщением."
-        return "✏️ " + prompt, input_rows(adapter, uid)
     return "Выберите действие:", core.menu_for(adapter, uid)
 
 
@@ -684,14 +720,7 @@ async def on_text(adapter: core.Adapter, user_id, text: str) -> bool:
         spaces.clear_review_confirmation(uid)
         comparison.picker_state().pop((adapter.name, uid), None)
     if cmd == "/status":
-        if not core.is_member(adapter, uid):
-            return False
-        message, rows = await status_view(adapter, uid)
-        if rows:
-            await adapter.send_menu(uid, message, rows)
-        else:
-            await adapter.notify(uid, message)
-        return True
+        return await _status_input(adapter, uid)
     if spaces.INSTALLED and await spaces.settings_input(adapter, uid, t):
         return True
     if spaces.INSTALLED and await spaces.create_input(adapter, uid, t):
@@ -714,92 +743,125 @@ async def on_text(adapter: core.Adapter, user_id, text: str) -> bool:
     key = (adapter.name, uid)
     rule_scope = core.WAITING_RULE.get(key)
     if rule_scope == "common" or isinstance(rule_scope, dict):
-        if not core.is_global_admin(adapter, uid):
-            core.WAITING_RULE.discard(key)
-            await adapter.notify(uid, "⛔ Общие правила меняет только главный администратор.")
-            return True
-        if t.startswith("/") and t != "/cancel":
-            await adapter.notify(uid, "Пришлите текст или нажмите «Отмена».")
-            return True
-        if isinstance(rule_scope, dict):
-            return await save_prompt_input(adapter, uid, key, t, rule_scope["prompt_revision"])
-        return await save_rule_input(adapter, uid, t, common=True)
+        return await _common_rule_input(adapter, uid, key, t, rule_scope)
     if spaces.in_management_only():
         await adapter.send_menu(uid, "Управление ботом", core.menu_for(adapter, uid))
         return True
-    if t == "/cancel":
+    return await _workspace_input(adapter, uid, key, t, cmd)
+
+
+async def _status_input(adapter, uid):
+    if not core.is_member(adapter, uid):
+        return False
+    message, rows = await status_view(adapter, uid)
+    if rows:
+        await adapter.send_menu(uid, message, rows)
+    else:
+        await adapter.notify(uid, message)
+    return True
+
+
+async def _common_rule_input(adapter, uid, key, text, rule_scope):
+    if not core.is_global_admin(adapter, uid):
+        core.WAITING_RULE.discard(key)
+        await adapter.notify(uid, "⛔ Общие правила меняет только главный администратор.")
+        return True
+    if text.startswith("/") and text != "/cancel":
+        await adapter.notify(uid, "Пришлите текст или нажмите «Отмена».")
+        return True
+    if isinstance(rule_scope, dict):
+        return await save_prompt_input(adapter, uid, key, text, rule_scope["prompt_revision"])
+    return await save_rule_input(adapter, uid, text, common=True)
+
+
+async def _workspace_input(adapter, uid, key, text, cmd):
+    if text == "/cancel":
         dialog_state.PendingMap(core.db, "people_confirmation").pop(key, None)
     if key in core.WAITING_MEDIA:
-        if t == "/cancel":
+        if text == "/cancel":
             core.WAITING_MEDIA.pop(key, None)
             await adapter.notify(uid, "Правка вложений отменена.")
         else:
             await adapter.notify(uid, review_media.PROMPT)
         return True
     if key in post_footer.WAITING:
-        if not core.is_admin(adapter, uid):
-            post_footer.WAITING.pop(key, None)
-            await adapter.notify(uid, "⛔ Настройка доступна только администратору.")
-            return True
-        if t == "/cancel":
-            post_footer.WAITING.pop(key, None)
-            await adapter.send_menu(uid, *post_footer.view())
-            return True
-        field = post_footer.WAITING[key]
-        try:
-            value = post_footer.validate(field, t)
-        except ValueError as e:
-            await adapter.notify(uid, core.err(e))
-            return True
-        c = post_footer.config()
-        c[field] = value
-        post_footer.save(c)
-        post_footer.WAITING.pop(key, None)
-        await adapter.send_menu(uid, *post_footer.view())
-        return True
-    if t in core.LABELS:
-        msg, rows = await core.on_menu(adapter, uid, core.LABELS[t])
+        return await _footer_input(adapter, uid, key, text)
+    if text in core.LABELS:
+        msg, rows = await core.on_menu(adapter, uid, core.LABELS[text])
         await adapter.send_menu(uid, msg, rows)
         return True
-    if key in core.WAITING_REJECT and cmd not in ("/rules", "/rule_add", "/rule_del"):
-        if cmd == "/cancel":
-            core.WAITING_REJECT.pop(key, None)
-            await adapter.notify(uid, "Отклонение отменено. Пост остался на проверке.")
-            return True
-        if cmd or not t or len(t.encode("utf-16-le")) // 2 > 1000:
-            await adapter.notify(uid, "Пришлите причину текстом до 1000 знаков или нажмите «Отмена».")
-            return True
-        did, attempt = core.WAITING_REJECT.pop(key)
-        _, message = await core.reject_post(adapter, uid, did, attempt, t)
-        await adapter.notify(uid, message)
-        return True
+
+    # Команды правил не должны стать текстом поста, причиной отклонения или комментарием.
+    rule_command = cmd in ("/rules", "/rule_add", "/rule_del")
+    if key in core.WAITING_REJECT and not rule_command:
+        return await _reject_input(adapter, uid, key, text, cmd)
     if cmd and cmd not in core.SAFE_CMDS and (key in core.WAITING_EDIT or key in core.WAITING_RULE or key in core.WAITING):
-        # неизвестная команда не должна стать ни текстом поста, ни правилом, ни комментарием для нейросети
         await adapter.notify(uid, "Неизвестная команда. Пришлите текст или нажмите «Отмена».")
         return True
-    if key in core.WAITING_EDIT and cmd not in ("/rules", "/rule_add", "/rule_del"):
-        did, attempt = core.WAITING_EDIT[key]
-        if cmd == "/cancel":
-            core.WAITING_EDIT.pop(key, None)
-            await adapter.notify(uid, "Отменено. Кнопки под постом работают как раньше.")
-            return True
-        keep, msg = await core._apply_edit(adapter, uid, did, attempt, t)
-        if not keep:
-            core.WAITING_EDIT.pop(key, None)
-        await adapter.notify(uid, msg)
-        return True
+    if key in core.WAITING_EDIT and not rule_command:
+        return await _edit_input(adapter, uid, key, text, cmd)
     if key in core.WAITING_RULE and not core.is_admin(adapter, uid):
         core.WAITING_RULE.discard(key)
         await adapter.notify(uid, "⛔ Настройки меняет только администратор.")
         return True
-    if key in core.WAITING_RULE and cmd not in ("/rules", "/rule_add", "/rule_del"):
-        return await save_rule_input(adapter, uid, t)
-    if t.lower().startswith("/cancel") and await core.on_comment(adapter, uid, t):
+    if key in core.WAITING_RULE and not rule_command:
+        return await save_rule_input(adapter, uid, text)
+    if text.lower().startswith("/cancel") and await core.on_comment(adapter, uid, text):
         return True
-    reply = core.rules_command(adapter, uid, t)  # команды важнее ожидания комментария: не улетают в LLM
+    reply = core.rules_command(adapter, uid, text)  # команды важнее ожидания комментария: не улетают в LLM
     if reply:
         await adapter.send_menu(uid, reply, core.rules_view()[1])
         if key in core.WAITING:
             await adapter.notify(uid, "✏️ Жду комментарий к посту.")
         return True
-    return await core.on_comment(adapter, uid, t)
+    return await core.on_comment(adapter, uid, text)
+
+
+async def _footer_input(adapter, uid, key, text):
+    if not core.is_admin(adapter, uid):
+        post_footer.WAITING.pop(key, None)
+        await adapter.notify(uid, "⛔ Настройка доступна только администратору.")
+        return True
+    if text == "/cancel":
+        post_footer.WAITING.pop(key, None)
+        await adapter.send_menu(uid, *post_footer.view())
+        return True
+    field = post_footer.WAITING[key]
+    try:
+        value = post_footer.validate(field, text)
+    except ValueError as e:
+        await adapter.notify(uid, core.err(e))
+        return True
+    c = post_footer.config()
+    c[field] = value
+    post_footer.save(c)
+    post_footer.WAITING.pop(key, None)
+    await adapter.send_menu(uid, *post_footer.view())
+    return True
+
+
+async def _reject_input(adapter, uid, key, text, cmd):
+    if cmd == "/cancel":
+        core.WAITING_REJECT.pop(key, None)
+        await adapter.notify(uid, "Отклонение отменено. Пост остался на проверке.")
+        return True
+    if cmd or not text or len(text.encode("utf-16-le")) // 2 > 1000:
+        await adapter.notify(uid, "Пришлите причину текстом до 1000 знаков или нажмите «Отмена».")
+        return True
+    did, attempt = core.WAITING_REJECT.pop(key)
+    _, message = await core.reject_post(adapter, uid, did, attempt, text)
+    await adapter.notify(uid, message)
+    return True
+
+
+async def _edit_input(adapter, uid, key, text, cmd):
+    did, attempt = core.WAITING_EDIT[key]
+    if cmd == "/cancel":
+        core.WAITING_EDIT.pop(key, None)
+        await adapter.notify(uid, "Отменено. Кнопки под постом работают как раньше.")
+        return True
+    keep, msg = await core._apply_edit(adapter, uid, did, attempt, text)
+    if not keep:
+        core.WAITING_EDIT.pop(key, None)
+    await adapter.notify(uid, msg)
+    return True

@@ -176,20 +176,23 @@ async def check_llm() -> str:
     return result
 
 
-async def status_text(adapter: core.Adapter, include_global=True) -> str:
-    """Сводка по черновикам и последним запускам генерации."""
-    now = time.time()
-    sid = spaces.active_id()
-    include_global = include_global and not sid
-    global_view = include_global and spaces.INSTALLED
+def _status_sources(global_view):
+    """В общей сводке учитываем только рабочие пространства с открытой базой."""
     sources = [(core.db, core.LLM_STATE)]
     platforms = set(core.ADAPTERS)
-    if global_view:
-        sources = [] if spaces.management_only() else sources
-        for row in spaces.root().db.execute("SELECT id FROM workspaces WHERE state='ready'").fetchall():
-            if (space := spaces.OPEN.get(row["id"])) is not None:
-                sources.append((space.db, space.memory["LLM_STATE"]))
-                platforms.update(space.memory["ADAPTERS"])
+    if not global_view:
+        return sources, platforms
+    if spaces.management_only():
+        sources.clear()
+    for row in spaces.root().db.execute("SELECT id FROM workspaces WHERE state='ready'"):
+        space = spaces.OPEN.get(row["id"])
+        if space is not None:
+            sources.append((space.db, space.memory["LLM_STATE"]))
+            platforms.update(space.memory["ADAPTERS"])
+    return sources, platforms
+
+
+def _draft_status_lines(sources, now):
     counts = [db.execute("""SELECT COUNT(*) FILTER (WHERE status='pending') AS pending,
         MIN(COALESCE(NULLIF(last_sent,0), created)) FILTER (WHERE status='pending') AS oldest,
         COUNT(*) FILTER (WHERE status IN ('publishing','regenerating')) AS stuck,
@@ -200,22 +203,64 @@ async def status_text(adapter: core.Adapter, include_global=True) -> str:
     pend, stuck, day, pub7, undated = (sum(row[key] for row in counts)
                                       for key in ("pending", "stuck", "day", "published", "undated"))
     oldest = min((row["oldest"] for row in counts if row["oldest"] is not None), default=None)
-    root_db = spaces.root().db if spaces.INSTALLED else core.db
-    handoff_where, handoff_args = ("", ()) if include_global else (" WHERE space_id=?", (sid,))
-    handoff_failed = root_db.execute(
-        "SELECT COUNT(*) FROM max_handoff_failures" + handoff_where, handoff_args).fetchone()[0]
-    notice_where = "" if include_global else " AND space_id=?"
-    notice_args = () if include_global else (sid,)
-    notice_issues = root_db.execute(
-        "SELECT COUNT(*) FROM max_handoff_notices WHERE state IN ('pending','unknown','failed')" + notice_where,
-        notice_args).fetchone()[0]
+    lines = [
+        f"На согласовании: {pend}" + (f" (старейший ждёт {core._ago(now - oldest)})" if oldest is not None else ""),
+        f"За сутки создано черновиков: {day}, опубликовано за неделю: {pub7}",
+    ]
+    if stuck:
+        lines.append(f"⚠️ Зависших черновиков: {stuck} (после перезапуска вернутся в работу)")
+    if undated:
+        lines.append(f"У {undated} старых публикаций дата отправки неизвестна; они не включены в недельную статистику.")
+    return lines
+
+
+def _generation_status(sources, now):
     state = max((state for _, state in sources), key=lambda state: max(state["ok"], state["err"]), default=None)
-    last = "нет данных"
-    if state is not None:
-        if state["err"] > state["ok"]:
-            last = f"последняя генерация закончилась ошибкой {core._ago(now - state['err'])} назад: {state['msg'][:100]}"
-        elif state["ok"]:
-            last = f"последний пост написан {core._ago(now - state['ok'])} назад"
+    if state is None:
+        return "нет данных"
+    if state["err"] > state["ok"]:
+        return f"последняя генерация закончилась ошибкой {core._ago(now - state['err'])} назад: {state['msg'][:100]}"
+    if state["ok"]:
+        return f"последний пост написан {core._ago(now - state['ok'])} назад"
+    return "нет данных"
+
+
+def _handoff_status_lines(space_id: int | None):
+    """None означает общий статус. Команда №0 получает такой же фильтр, как остальные."""
+    db = spaces.queue_db()
+    scope = "" if space_id is None else " WHERE space_id=?"
+    args = () if space_id is None else (space_id,)
+    handoff_failed = db.execute("SELECT COUNT(*) FROM max_handoff_failures" + scope, args).fetchone()[0]
+    notice_filter = "" if space_id is None else " AND space_id=?"
+    notice_issues = db.execute(
+        "SELECT COUNT(*) FROM max_handoff_notices WHERE state IN ('pending','unknown','failed')" + notice_filter,
+        args).fetchone()[0]
+    lines = []
+    if handoff_failed:
+        lines.append(f"⚠️ Материалов с terminal failure/истечением: {handoff_failed}.")
+        latest = db.execute(
+            "SELECT uid,source_mid,space_id,attempts,reason FROM max_handoff_failures"
+            + scope + " ORDER BY failed_at DESC LIMIT 3", args).fetchall()
+        for row in latest:
+            space = f" · пространство {row['space_id']}" if space_id is None else ""
+            lines.append(f"• пользователь {row['uid']}{space} · mid {row['source_mid'] or '—'} · "
+                         f"{row['attempts']} попыток · {row['reason'][:100]}")
+    if notice_issues:
+        lines.append(f"⚠️ Не завершены предупреждения о потерянных материалах: {notice_issues}.")
+    return lines
+
+
+async def status_text(adapter: core.Adapter, include_global=True) -> str:
+    """Сводка по черновикам и последним запускам генерации."""
+    now = time.time()
+    sid = spaces.active_id()
+    include_global = include_global and not sid
+    global_view = include_global and spaces.INSTALLED
+    sources, platforms = _status_sources(global_view)
+    # Берём число ошибок и их примеры до сетевых запросов, пока очередь не изменилась.
+    draft_lines = _draft_status_lines(sources, now)
+    handoff_lines = _handoff_status_lines(None if include_global else sid)
+    last = _generation_status(sources, now)
     balance = await core.aitunnel_balance() if include_global else None
     try:
         free = f"{shutil.disk_usage(core.DATA).free / 1e9:.1f} ГБ"
@@ -225,26 +270,11 @@ async def status_text(adapter: core.Adapter, include_global=True) -> str:
              f"Версия: {await ops.version()}",
              f"Мессенджеры: {', '.join(sorted(platforms)) or 'нет'}",
              video_analysis.status(),
-             f"Модель для проверки: {comparison.display_model(comparison.default_model())}", f"Генерация: {last}",
-             f"На согласовании: {pend}" + (f" (старейший ждёт {core._ago(now - oldest)})" if oldest is not None else ""),
-             f"За сутки создано черновиков: {day}, опубликовано за неделю: {pub7}"]
+             f"Модель для проверки: {comparison.display_model(comparison.default_model())}", f"Генерация: {last}"]
     if global_view:
         lines.insert(1, f"Рабочих пространств в сводке: {len(sources)}")
-    if stuck:
-        lines.append(f"⚠️ Зависших черновиков: {stuck} (после перезапуска вернутся в работу)")
-    if undated:
-        lines.append(f"У {undated} старых публикаций дата отправки неизвестна; они не включены в недельную статистику.")
-    if handoff_failed:
-        lines.append(f"⚠️ Материалов с terminal failure/истечением: {handoff_failed}.")
-        latest = root_db.execute(
-            "SELECT uid,source_mid,space_id,attempts,reason FROM max_handoff_failures"
-            + handoff_where + " ORDER BY failed_at DESC LIMIT 3", handoff_args).fetchall()
-        for row in latest:
-            space = f" · пространство {row['space_id']}" if include_global else ""
-            lines.append(f"• пользователь {row['uid']}{space} · mid {row['source_mid'] or '—'} · "
-                         f"{row['attempts']} попыток · {row['reason'][:100]}")
-    if notice_issues:
-        lines.append(f"⚠️ Не завершены предупреждения о потерянных материалах: {notice_issues}.")
+    lines.extend(draft_lines)
+    lines.extend(handoff_lines)
     if balance:
         lines.append(balance)
     lines.append(f"Свободно на диске: {free}")

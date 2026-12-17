@@ -59,33 +59,70 @@ def _dump_marks(m: dict[str, str]) -> str:
     return ",".join(sorted(f"{k}?" if v == "unknown" else k for k, v in m.items()))
 
 
-def housekeeping() -> int:
-    """Уборка: закрываем черновики без решения старше DRAFT_TTL_DAYS (статус expired, файлы удаляем),
-    стираем оставшиеся файлы опубликованных/удалённых/просроченных постов и файлы-сироты (которых нет ни в одном черновике).
-    Вызывается при старте и периодически (HOUSEKEEPING_SEC). Возвращает число закрытых черновиков."""
-    dialog_state.cleanup(core.db)
-    now = time.time()
+def _prune_throttles(now):
+    for history, ttl in ((core._ALERT_LAST, int(core.env("ALERT_THROTTLE_SEC", "300"))),
+                         (core._RL_ALERT, 3600)):
+        for key, last in list(history.items()):
+            if now - last > ttl:
+                del history[key]
+
+
+def _prune_history(now):
+    cutoff = now - QUEUE_HISTORY_TTL
+    tables = {row[0] for row in core.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    try:
+        _prune_records(tables, now, cutoff)
+        core.db.commit()
+    except Exception:
+        core.db.rollback()
+        raise
+
+
+def _prune_records(tables, now, cutoff):
     core.db.execute("DELETE FROM requests WHERE created<?", (now - core.REQ_TTL,))
     core.db.execute("DELETE FROM rate_events WHERE created<?", (now - core.RATE_EVENT_TTL,))
-    has_actions = core.db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='max_actions'").fetchone()
-    if has_actions:
+    if "max_actions" in tables:
         core.db.execute("""DELETE FROM command_results WHERE created<? AND NOT EXISTS (
             SELECT 1 FROM max_actions a WHERE a.event_key=command_results.event_key
-            AND a.state IN ('pending','processing'))""", (now - QUEUE_HISTORY_TTL,))
+            AND a.state IN ('pending','processing'))""", (cutoff,))
+        core.db.execute("DELETE FROM max_actions WHERE state IN ('done','failed') AND created>0 AND created<?",
+                        (cutoff,))
     else:
-        core.db.execute("DELETE FROM command_results WHERE created<?", (now - QUEUE_HISTORY_TTL,))
-    core.db.execute("DELETE FROM max_inbox WHERE state IN ('done','expired') AND created<?", (now - QUEUE_HISTORY_TTL,))
-    if core.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='max_approval_delivery'").fetchone():
+        core.db.execute("DELETE FROM command_results WHERE created<?", (cutoff,))
+    core.db.execute("""DELETE FROM max_inbox WHERE state IN ('done','expired','quarantined')
+                       AND cache_retry_at IS NULL AND created<?""", (cutoff,))
+    if "max_handoff_notices" in tables:
+        core.db.execute("""DELETE FROM max_handoff_notices WHERE id IN (
+            SELECT id FROM max_handoff_notices WHERE state IN ('done','skipped','failed','unknown')
+            AND COALESCE(closed_at,created)<? LIMIT ?)""", (cutoff, CLEANUP_BATCH))
+        core.db.execute("""DELETE FROM max_handoff_failures WHERE event_key IN (
+            SELECT f.event_key FROM max_handoff_failures f WHERE f.failed_at<? AND NOT EXISTS (
+                SELECT 1 FROM max_handoff_notices n WHERE n.event_key=f.event_key)
+            LIMIT ?)""", (cutoff, CLEANUP_BATCH))
+    if "max_notices" in tables:
+        # Old versions insert exactly three values into max_notices. Use the UI queue
+        # for expiry so that rollback can still write to that table.
+        core.db.execute("""INSERT OR IGNORE INTO max_ui_cleanup(op,mid,next_try,created)
+                           SELECT 'forget_notice',mid,?,? FROM max_notices""", (now + QUEUE_HISTORY_TTL, now))
+    if "max_approval_delivery" in tables:
         core.db.execute("""DELETE FROM max_approval_delivery
                            WHERE NOT EXISTS (
                                SELECT 1 FROM drafts d WHERE d.id=max_approval_delivery.did
                                AND d.attempts=max_approval_delivery.attempt
                                AND d.status IN ('pending','regenerating'))""")
-    if has_actions:
-        core.db.execute("DELETE FROM max_actions WHERE state IN ('done','failed') AND created>0 AND created<?",
-                        (now - QUEUE_HISTORY_TTL,))
-    core.db.commit()
+
+
+def housekeeping() -> int:
+    """Уборка: закрываем черновики без решения старше DRAFT_TTL_DAYS (статус expired, файлы удаляем),
+    стираем оставшиеся файлы опубликованных/удалённых/просроченных постов и файлы-сироты (которых нет ни в одном черновике).
+    Вызывается при старте и периодически (HOUSEKEEPING_SEC). Возвращает число закрытых черновиков."""
+    import max_queue
+    dialog_state.cleanup(core.db)
+    now = time.time()
+    if not spaces.active_id():
+        max_queue.clean_due_cache(now)
+    _prune_history(now)
+    _prune_throttles(now)
     expired = 0
     ttl = int(core.env("DRAFT_TTL_DAYS", "7"))  # 0 — не закрывать
     if ttl > 0:
@@ -153,8 +190,11 @@ def clear_source_cache(d, commit=True):
         if commit:
             core.db.commit()
     if d.get("source_key"):
+        # The worker owns queued downloads, including retries after a disk error.
+        # A late publication must not repeat that I/O or fail because of it.
         import max_queue
-        max_queue.clear_cache(d["source_key"])
+        if not spaces.queue_db().execute("SELECT 1 FROM max_inbox WHERE event_key=?", (d["source_key"],)).fetchone():
+            max_queue.clear_cache(d["source_key"])
 
 
 def scrub_published(d):

@@ -42,6 +42,7 @@ OPEN: dict[int, Any] = {}
 ACTIVE: Counter[int] = Counter()
 WAITING_CREATE: set[str] = set()
 WAITING_MEMBER: set[tuple[int, str]] = set()
+_MENU_INPUTS = ("WAITING", "WAITING_EDIT", "WAITING_REJECT", "WAITING_MEDIA", "footer_waiting")
 
 
 class Mapping(MutableMapping):
@@ -409,45 +410,58 @@ def resolve_legacy_submission(message):
         route_submission(message)
 
 
-def for_user(uid, continue_input=False):
-    uid = str(uid)
-    management = management_only()
-    owner = root().db.execute("SELECT id FROM workspaces WHERE owner=?", (uid,)).fetchone()
-    if not owner and root().owner == uid and not management:
-        owner = {"id": 0}
-    selected = root().db.execute("SELECT sid FROM workspace_routes WHERE uid=?", (str(uid),)).fetchone()
-    if owner:
-        if continue_input and selected:
-            sid = selected["sid"]
-            import core
-            if sid == 0:
-                memory, rules = root().memories, getattr(core.WAITING_RULE, "root", core.WAITING_RULE)
-                allowed = _root_allows(uid)
-            elif sid in OPEN:
-                memory, rules = OPEN[sid].memory, OPEN[sid].waiting_rule
-                allowed = uid in memory["ADAPTERS"]["max"].allowed
-            else:
-                memory, rules, allowed = {}, set(), False
-            key = ("max", uid)
-            pending = any(key in memory.get(name, {}) for name in
-                          ("WAITING", "WAITING_EDIT", "WAITING_REJECT", "WAITING_MEDIA", "footer_waiting"))
-            workspace_form = sid == 0 and global_admin(uid) and (
-                uid in WAITING_CREATE or settings_state().get(key, {}).get("waiting"))
-            if allowed and (pending or key in rules or (sid, uid) in WAITING_MEMBER or workspace_form):
-                return sid
-        return owner["id"]
-    if selected and archived_selection(uid):
-        return 0
-    if selected and selected["sid"] == 0 and _root_allows(uid) and (not management or global_admin(uid)):
-        return 0
-    if selected and selected["sid"] in OPEN and str(uid) in OPEN[selected["sid"]].memory["ADAPTERS"]["max"].allowed:
-        return selected["sid"]
+def _can_resume_input(uid, sid):
+    """Незавершённый ввод меняет маршрут владельца только пока доступ к команде открыт."""
+    key = ("max", uid)
+    if sid == 0:
+        if not _root_allows(uid):
+            return False
+        if global_admin(uid) and (uid in WAITING_CREATE or settings_state().get(key, {}).get("waiting")):
+            return True
+        space = root_context()
+    else:
+        space = OPEN.get(sid)
+        if space is None or uid not in space.memory["ADAPTERS"]["max"].allowed:
+            return False
+    return (any(key in space.memory.get(name, {}) for name in _MENU_INPUTS)
+            or key in space.waiting_rule or (sid, uid) in WAITING_MEMBER)
+
+
+def _member_route(uid, selected, management):
+    if selected is not None:
+        if archived_selection(uid):
+            return 0
+        if selected == 0 and _root_allows(uid) and (not management or global_admin(uid)):
+            return 0
+        if selected in OPEN and uid in OPEN[selected].memory["ADAPTERS"]["max"].allowed:
+            return selected
     if global_admin(uid):
         return 0
     for sid, space in OPEN.items():
-        if str(uid) in space.memory["ADAPTERS"]["max"].allowed:
+        if uid in space.memory["ADAPTERS"]["max"].allowed:
             return sid
     return 0
+
+
+def for_user(uid, continue_input=False):
+    """Новый материал владельца идёт в свою команду, ответ на форму — в место её открытия."""
+    uid = str(uid)
+    management = management_only()
+    db = root().db
+    owner = db.execute("SELECT id FROM workspaces WHERE owner=?", (uid,)).fetchone()
+    home = owner["id"] if owner else None
+    if home is None and root().owner == uid and not management:
+        home = 0
+    if home is not None and not continue_input:
+        return home
+
+    route = db.execute("SELECT sid FROM workspace_routes WHERE uid=?", (uid,)).fetchone()
+    selected = route["sid"] if route else None
+    if home is None:
+        return _member_route(uid, selected, management)
+    if selected is not None and _can_resume_input(uid, selected):
+        return selected
+    return home
 
 
 @contextmanager
@@ -465,7 +479,7 @@ def clear_menu_input(uid):
     import core
     key = ("max", uid)
     for memory in [root().memories, *(s.memory for s in OPEN.values())]:
-        for name in ("WAITING", "WAITING_EDIT", "WAITING_REJECT", "WAITING_MEDIA", "footer_waiting"):
+        for name in _MENU_INPUTS:
             memory[name].pop(key, None)
     getattr(core.WAITING_RULE, "root", core.WAITING_RULE).discard(key)
     for space in OPEN.values():
@@ -550,85 +564,93 @@ async def route_update(adapter, update):
     if kind == "bot_started":
         uid = update["user"]["user_id"]
         sid = 0 if global_admin(uid) else for_user(uid)
-    elif kind == "message_callback":
-        cb = update["callback"]
-        payload = cb.get("payload") or ""
-        sid = 0
-        if payload.startswith("w:"):
-            _, number, payload = payload.split(":", 2)
-            sid = int(number)
-            update = {**update, "callback": {**cb, "payload": payload, "_button_payload": cb["payload"]}}
-        if payload.startswith("d:source:"):
-            await adapter.on_callback(update["callback"])
-            return True
-        uid = str(cb["user"]["user_id"])
-        if is_team_choice(payload):
-            await adapter.reject_participant_callback(
-                {**cb, "message": update.get("message")},
-                "Материалы автоматически передаются администратору. Пришлите фото или видео с подписью.",
-            )
-            return True
-        admin_home = payload in ("m:admin", "m:menu") and global_admin(uid)
-        if admin_home:
-            sid = 0
-        navigate = payload.startswith("m:") and not is_review_inbox(payload) and not payload.startswith(
-            ("m:space_save:", "m:space_apply:", "m:cancel"))
-        if navigate:
-            import core
-            space = OPEN.get(sid) if sid else None
-            local = space.memory["ADAPTERS"]["max"] if space else adapter
-            if (not sid or space) and core.is_admin(local, uid) and clear_draft_inputs(uid, keep=sid):
-                update = {**update, "callback": {**update["callback"], "_draft_input_cancelled": True}}
-        if admin_home:
-            clear_menu_input(uid)
-        if sid == 0:
-            import core
-            home = for_user(uid)
-            if home and not core.is_member(adapter, uid):
-                space = get(home)
-                with enter(space):
-                    own = space.memory["ADAPTERS"]["max"]
-                    if not core.is_admin(own, uid):
-                        await own.reject_participant_callback({**cb, "message": update.get("message")})
-                    elif payload in ("m:admin", "m:menu"):
-                        # Only navigation may cross a stale root namespace. Never reinterpret draft IDs.
-                        action = "m:admin"
-                        select_for_user(uid, home)
-                        with handling(space):
-                            await own.handle({**update, "_routed": True, "callback": {**cb, "payload": action}})
-                    else:
-                        await own.send_notice_menu(uid, "Эта кнопка относится к основному пространству. Откройте свой пост заново.",
-                                                   [[("Моё пространство", "m:admin")]])
-                return True
-            # A confirmation or cancel button belongs to its original dialog.
-            # An old button must not redirect text away from the current space.
-            if core.is_admin(adapter, uid) and not is_review_inbox(payload) and not payload.startswith(
-                    ("d:", "m:space_save:", "m:space_apply:", "m:cancel")) and (
-                    not archived_selection(uid) or (global_admin(uid) and payload == "m:root_workspace")):
-                select_for_user(uid, 0)
-            # Разворачиваем namespace основного пространства, не перенаправляя по владельцу.
-            await adapter.handle({**update, "_routed": True})
-            return True
-    else:
-        return False
-    if sid:
-        uid = str((update.get("callback", {}).get("user") or update.get("user") or {}).get("user_id"))
-        if sid not in OPEN and not settings_record(sid):
-            await adapter.notify(uid, "Это пространство недоступно. Откройте актуальное меню.")
-            return True
-        space = get(sid)
-        if uid in space.memory["ADAPTERS"]["max"].allowed and not (
-                kind == "message_callback" and payload.startswith(("d:", "m:cancel"))):
-            local = space.memory["ADAPTERS"]["max"]
-            legacy_choice = kind == "message_callback" and payload == "m:menu" and (
-                any(uid in item.memory["ADAPTERS"]["max"].admins for item in OPEN.values())
-            )
-            if uid in local.admins or legacy_choice:
-                select_for_user(uid, sid)
-        with handling(space):
-            await space.memory["ADAPTERS"]["max"].handle({**update, "_routed": True})
-        return True
+        if sid:
+            return await _route_workspace_update(adapter, update, sid, str(uid))
+    if kind == "message_callback":
+        return await _route_callback(adapter, update)
     return False
+
+
+async def _route_callback(adapter, update):
+    import core
+    cb = update["callback"]
+    payload = cb.get("payload") or ""
+    sid = 0
+    if payload.startswith("w:"):
+        _, number, payload = payload.split(":", 2)
+        sid = int(number)
+        update = {**update, "callback": {**cb, "payload": payload, "_button_payload": cb["payload"]}}
+    if payload.startswith("d:source:"):
+        await adapter.on_callback(update["callback"])
+        return True
+    uid = str(cb["user"]["user_id"])
+    if is_team_choice(payload):
+        await adapter.reject_participant_callback(
+            {**cb, "message": update.get("message")},
+            "Материалы автоматически передаются администратору. Пришлите фото или видео с подписью.",
+        )
+        return True
+    admin_home = payload in ("m:admin", "m:menu") and global_admin(uid)
+    if admin_home:
+        sid = 0
+    navigate = payload.startswith("m:") and not is_review_inbox(payload) and not payload.startswith(
+        ("m:space_save:", "m:space_apply:", "m:cancel"))
+    if navigate:
+        space = OPEN.get(sid) if sid else None
+        local = space.memory["ADAPTERS"]["max"] if space else adapter
+        if (not sid or space) and core.is_admin(local, uid) and clear_draft_inputs(uid, keep=sid):
+            update = {**update, "callback": {**update["callback"], "_draft_input_cancelled": True}}
+    if admin_home:
+        clear_menu_input(uid)
+    if sid:
+        return await _route_workspace_update(adapter, update, sid, uid, payload)
+    return await _route_root_callback(adapter, update, cb, uid, payload)
+
+
+async def _route_root_callback(adapter, update, cb, uid, payload):
+    import core
+    home = for_user(uid)
+    if home and not core.is_member(adapter, uid):
+        space = get(home)
+        with enter(space):
+            own = space.memory["ADAPTERS"]["max"]
+            if not core.is_admin(own, uid):
+                await own.reject_participant_callback({**cb, "message": update.get("message")})
+            elif payload in ("m:admin", "m:menu"):
+                # Only navigation may cross a stale root namespace. Never reinterpret draft IDs.
+                select_for_user(uid, home)
+                with handling(space):
+                    await own.handle({**update, "_routed": True, "callback": {**cb, "payload": "m:admin"}})
+            else:
+                await own.send_notice_menu(uid, "Эта кнопка относится к основному пространству. Откройте свой пост заново.",
+                                           [[("Моё пространство", "m:admin")]])
+        return True
+    # A confirmation or cancel button belongs to its original dialog.
+    # An old button must not redirect text away from the current space.
+    if core.is_admin(adapter, uid) and not is_review_inbox(payload) and not payload.startswith(
+            ("d:", "m:space_save:", "m:space_apply:", "m:cancel")) and (
+            not archived_selection(uid) or (global_admin(uid) and payload == "m:root_workspace")):
+        select_for_user(uid, 0)
+    # Разворачиваем namespace основного пространства, не перенаправляя по владельцу.
+    await adapter.handle({**update, "_routed": True})
+    return True
+
+
+async def _route_workspace_update(adapter, update, sid, uid, payload=""):
+    if sid not in OPEN and not settings_record(sid):
+        await adapter.notify(uid, "Это пространство недоступно. Откройте актуальное меню.")
+        return True
+    space = get(sid)
+    local = space.memory["ADAPTERS"]["max"]
+    if uid in local.allowed and not payload.startswith(("d:", "m:cancel")):
+        legacy_choice = payload == "m:menu" and any(
+            uid in item.memory["ADAPTERS"]["max"].admins for item in OPEN.values()
+        )
+        if uid in local.admins or legacy_choice:
+            select_for_user(uid, sid)
+    with handling(space):
+        await local.handle({**update, "_routed": True})
+    return True
 
 
 def namespace(buttons, sid):
@@ -1013,7 +1035,7 @@ def settings_busy(space):
     # the same per-user queue. It is unsafe to attribute such a material to one space,
     # so configuration changes wait until that short ordered phase completes.
     for row in queue.execute("""SELECT payload FROM max_actions
-                                WHERE state IN ('pending','processing')""").fetchall():
+                                WHERE state IN ('pending','processing')"""):
         try:
             payload = json.loads(row["payload"] or "{}")
         except (TypeError, ValueError):
@@ -1024,9 +1046,17 @@ def settings_busy(space):
                                  "(status='pending' AND COALESCE(published_to,'')!='') LIMIT 1").fetchone())
 
 
+def _settings_conflict(sid, before) -> str | None:
+    row = settings_record(sid)
+    if not row or settings_values(row) != before:
+        return "Настройки уже изменились. Откройте пространство заново."
+    if update_in_progress():
+        return "Обновление ещё проверяется. Повторите изменение через пару минут."
+    return None
+
+
 async def settings_save(adapter, uid, payload):
     import core
-    from tg import Telegram
     key = (adapter.name, str(uid))
     state = settings_state()
     saved = state.get(key)
@@ -1034,22 +1064,16 @@ async def settings_save(adapter, uid, payload):
         return "Подтверждение устарело. Откройте настройки пространства заново.", None
     state.pop(key)  # consume before any network operation
     sid, values = saved["sid"], saved["values"][:]
-    row = settings_record(sid)
     before = saved["before"]
-    if not row or settings_values(row) != before:
-        return "Настройки уже изменились. Откройте пространство заново.", None
-    if update_in_progress():
-        return "Обновление ещё проверяется. Повторите изменение через пару минут.", None
+    if conflict := _settings_conflict(sid, before):
+        return conflict, None
     if values[3] and values[3] != (before[3] or "").lower():
         try:
             values[3] = await _unique_telegram_channel(values[3], sid)
         except ValueError as exc:
             return core.err(exc), None
-        row = settings_record(sid)
-        if not row or settings_values(row) != before:
-            return "Настройки уже изменились. Откройте пространство заново.", None
-        if update_in_progress():
-            return "Обновление ещё проверяется. Повторите изменение через пару минут.", None
+        if conflict := _settings_conflict(sid, before):
+            return conflict, None
     space = get(sid) if sid else root_context()
     # Validate again: another workspace or the root settings may have changed since the prompt.
     try:
@@ -1058,54 +1082,76 @@ async def settings_save(adapter, uid, payload):
         return core.err(exc), None
     name_only = values[0] != before[0] and values[1:] == before[1:]
     if name_only and (sid or configured_root(root().db)):
-        db = root().db
-        try:
-            if sid:
-                db.execute("UPDATE workspaces SET name=? WHERE id=?", (values[0], sid))
-            else:
-                persist_root(values)
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-        if not sid:
-            root().name = values[0]
-        space.name = values[0]
-        text, rows = settings_card(sid)
-        return "Настройки сохранены.\n\n" + text, rows
-    if (not sid or values != before) and settings_busy(space):
-        return "Есть обработка или незавершённая публикация. Дождитесь обработки, проверьте частичные и неизвестные результаты в каналах и повторите изменение.", None
+        _rename_workspace(space, values)
+    elif (not sid or values != before) and settings_busy(space):
+        return ("Есть обработка или незавершённая публикация. Дождитесь обработки, проверьте частичные "
+                "и неизвестные результаты в каналах и повторите изменение.", None)
+    else:
+        conflict = await _change_workspace_bindings(space, before[1], values)
+        if conflict:
+            return conflict, None
+    text, rows = settings_card(sid)
+    return "Настройки сохранены.\n\n" + text, rows
+
+
+def _rename_workspace(space, values):
+    db = root().db
+    try:
+        if space.id:
+            db.execute("UPDATE workspaces SET name=? WHERE id=?", (values[0], space.id))
+        else:
+            persist_root(values)
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+    if not space.id:
+        root().name = values[0]
+    space.name = values[0]
+
+
+async def _change_workspace_bindings(space, old_owner, values) -> str | None:
+    import os
+
+    from tg import Telegram
+
     old_tg = space.memory["ADAPTERS"].get("tg")
     new_tg = old_tg
     if values[3] and old_tg is None:
-        import os
         new_tg = Telegram(os.environ["TG_TOKEN"], values[3])
     try:
-        if sid:
-            root().db.execute("UPDATE workspaces SET name=?,owner=?,max_channel=?,tg_channel=? WHERE id=?", (*values, sid))
+        if space.id:
+            root().db.execute("UPDATE workspaces SET name=?,owner=?,max_channel=?,tg_channel=? WHERE id=?", (*values, space.id))
         else:
             persist_root(values)
-        if row["owner"] != values[1]:
-            space.db.execute("DELETE FROM people WHERE platform='max' AND uid=?", (row["owner"],))
-            if sid:
+        if old_owner != values[1]:
+            space.db.execute("DELETE FROM people WHERE platform='max' AND uid=?", (old_owner,))
+            if space.id:
                 space.db.commit()
-            root().db.execute("DELETE FROM workspace_routes WHERE uid IN (?,?)", (row["owner"], values[1]))
+            root().db.execute("DELETE FROM workspace_routes WHERE uid IN (?,?)", (old_owner, values[1]))
         root().db.commit()
-    except sqlite3.IntegrityError:
+    except BaseException as exc:
         root().db.rollback()
+        if space.id:
+            space.db.rollback()
         if new_tg is not None and new_tg is not old_tg:
             await new_tg.bot.session.close()
-        return "Владелец или одна из групп уже привязаны к другому пространству.", None
-    except BaseException:
-        root().db.rollback()
-        space.db.rollback()
-        if new_tg is not None and new_tg is not old_tg:
-            await new_tg.bot.session.close()
+        if isinstance(exc, sqlite3.IntegrityError):
+            return "Владелец или одна из групп уже привязаны к другому пространству."
         raise
+
+    _apply_workspace_bindings(space, old_owner, values, new_tg)
+    if old_tg is not None and not values[3]:
+        await old_tg.bot.session.close()
+    return None
+
+
+def _apply_workspace_bindings(space, old_owner, values, new_tg):
+    import core
     space.name = values[0]
     ad = space.memory["ADAPTERS"]["max"]
     ad.channel = values[2]
-    if sid:
+    if space.id:
         ad.base_admins = list(dict.fromkeys([*global_admin_ids(), values[1]]))
         ad.base_approvers, ad.base_employees = [values[1]], [values[1]]
     else:
@@ -1117,19 +1163,15 @@ async def settings_save(adapter, uid, payload):
         space.memory["ADAPTERS"]["tg"] = new_tg
     else:
         space.memory["ADAPTERS"].pop("tg", None)
-    with enter(space if sid else None):
+    with enter(space if space.id else None):
         core.refresh_people(ad)
         for kind in ("max_confirmation", "confirmation_channels", "people_confirmation"):
             dialog_state.PendingMap(space.db, kind).clear()
-        if row["owner"] != values[1]:
+        if old_owner != values[1]:
             for kind in ("WAITING", "WAITING_EDIT", "WAITING_REJECT", "WAITING_MEDIA", "footer_waiting"):
-                space.memory[kind].pop(("max", row["owner"]), None)
-            space.waiting_rule.discard(("max", row["owner"]))
+                space.memory[kind].pop(("max", old_owner), None)
+            space.waiting_rule.discard(("max", old_owner))
     core.refresh_people(root().adapters["max"])
-    if old_tg is not None and not values[3]:
-        await old_tg.bot.session.close()
-    text, rows = settings_card(sid)
-    return "Настройки сохранены.\n\n" + text, rows
 
 
 async def settings_menu(adapter, uid, payload, parts):

@@ -1,6 +1,14 @@
 services:
   bot:
-    build: .
+    build:
+      context: .
+      args:
+        BOT_UID: "${BOT_UID:-1000}"
+        BOT_GID: "${BOT_GID:-1000}"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     container_name: post_bot
     restart: unless-stopped        # поднимется сам после сбоя и после перезагрузки сервера
     env_file: .env                 # все настройки и токены — в файле .env

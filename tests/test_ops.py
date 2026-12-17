@@ -376,6 +376,12 @@ def sandbox(tmp_path):
     # подставной «python»: main.py завершается кодами из файла exits (по одному на запуск), updater.py просто пишет в лог
     (bin_dir / "python").write_text(
         "#!/bin/sh\n"
+        'if [ "$1 $2" = "-m venv" ]; then\n'
+        '  mkdir -p "$4/bin" || exit 1\n'
+        '  ln -sf "$0" "$4/bin/python" || exit 1\n'
+        '  ln -sf "$(dirname "$0")/pip" "$4/bin/pip" || exit 1\n'
+        '  exit 0\n'
+        'fi\n'
         f"echo \"$@\" >> {log}\n"
         "case \"$1\" in\n"
         f"  main.py) c=$(head -n1 {tmp_path}/exits); sed -i 1d {tmp_path}/exits; exit ${{c:-0}} ;;\n"
@@ -390,7 +396,7 @@ def sandbox(tmp_path):
 def run_entry(sb, exits, env=None):
     (sb.tmp / "exits").write_text("\n".join(map(str, exits)) + "\n")
     e = {**os.environ, "PATH": f"{sb.bin}:{os.environ['PATH']}", "APP_DIR": str(sb.app),
-         "DATA_DIR": str(sb.tmp / "data"), "REQ_STAMP": str(sb.tmp / "stamp"), **(env or {})}
+         "DATA_DIR": str(sb.tmp / "data"), "BOT_RUNTIME_DIR": str(sb.tmp / "runtime"), **(env or {})}
     e.pop("GITHUB_REPO", None)
     e.update(env or {})
     p = subprocess.run(["sh", str(ROOT / "entrypoint.sh")], capture_output=True, text=True, env=e, timeout=30)
@@ -476,7 +482,7 @@ def test_failed_update_names_the_failing_test_and_reason(repos, tmp_path):
     assert len(r["detail"].splitlines()) <= 8  # коротко: тест и причина, без полотна вывода
 
 
-def test_failed_dependency_install_forces_resync_after_rollback(sandbox):
+def test_failed_dependency_install_preserves_original_environment_for_rollback(sandbox):
     import hashlib
     import shlex
     code = sandbox.app / 'code'
@@ -486,7 +492,13 @@ def test_failed_dependency_install_forces_resync_after_rollback(sandbox):
     old = sandbox.tmp / 'old-requirements'
     old.write_text('old\n')
     old_hash = hashlib.sha256(old.read_bytes()).hexdigest()
-    (sandbox.tmp / 'stamp').write_text(old_hash + '\n')
+    runtime = sandbox.tmp / "runtime"
+    active = runtime / "a"
+    (active / "bin").mkdir(parents=True)
+    (active / "bin/python").symlink_to(sandbox.bin / "python")
+    (active / "bin/pip").symlink_to(sandbox.bin / "pip")
+    (active / "requirements.sha").write_text(old_hash + "\n")
+    (runtime / "current").symlink_to("a")
     data = sandbox.tmp / 'data'
     data.mkdir()
     (data / 'update_state.json').write_text(json.dumps({'status': 'probation', 'prev': 'abc'}))
@@ -496,13 +508,15 @@ def test_failed_dependency_install_forces_resync_after_rollback(sandbox):
         f'case "$*" in *--rollback*) cp {shlex.quote(str(old))} {shlex.quote(str(code / "requirements.txt"))} ;; esac\ncase "$1" in')
     python.write_text(script)
     pip_log = sandbox.tmp / 'pip-calls'
-    first = sandbox.tmp / 'first-install'
     (sandbox.bin / 'pip').write_text('#!/bin/sh\n'
-        f'echo "$*" >> {shlex.quote(str(pip_log))}\n'
-        f'if [ ! -f {shlex.quote(str(first))} ]; then touch {shlex.quote(str(first))}; exit 1; fi\n'
-        'exit 0\n')
+        f'echo "$0 $*" >> {shlex.quote(str(pip_log))}\n'
+        'case "$*" in *"-r "*) exit 1 ;; esac\n')
     p, calls = run_entry(sandbox, [0], {'GITHUB_REPO': 'file:///x', 'CODE_DIR': str(code)})
     assert p.returncode == 0
     assert any('--rollback' in call for call in calls)
-    assert len(pip_log.read_text().splitlines()) == 2
-    assert (sandbox.tmp / 'stamp').read_text().strip() == old_hash
+    installs = pip_log.read_text().splitlines()
+    assert len(installs) == 2 and all(str(runtime / "b/bin/pip") in cmd for cmd in installs)
+    assert not (runtime / "b/requirements.sha").exists()
+    assert (runtime / "current").resolve() == active
+    assert (active / "requirements.sha").read_text().strip() == old_hash
+    assert calls[-1] == "main.py"

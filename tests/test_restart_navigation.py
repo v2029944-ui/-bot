@@ -109,6 +109,25 @@ def test_foreign_root_post_action_is_not_reinterpreted_and_warning_is_single_men
     assert not any(c for c in api.of("POST") if c[2].get("chat_id"))
 
 
+def test_owner_only_resumes_input_in_another_team_while_access_is_valid(runtime):
+    ad, _ = runtime
+    home = create(ad, 11)["id"]
+    other = spaces.get(create(ad, 22, -102)["id"])
+    key = ("max", "11")
+    with spaces.enter(other):
+        core._add_person(core.ADAPTERS["max"], "11", "Редактор", "adm")
+        core.WAITING_EDIT[key] = (10, 2)
+        spaces.select_for_draft_input(11)
+
+    assert spaces.for_user(11) == home
+    assert spaces.for_user(11, continue_input=True) == other.id
+    with spaces.enter(other):
+        assert core.WAITING_EDIT[key] == (10, 2)
+        core._remove_person(core.ADAPTERS["max"], "11", "Редактор")
+        assert key in core.WAITING_EDIT  # сохранившаяся форма не даёт доступ к команде
+    assert spaces.for_user("11", continue_input=True) == home
+
+
 def test_notifications_preserve_open_dialog_in_other_space(runtime, monkeypatch):
     root_ad, _ = runtime
     a, b = create(root_ad, 1), create(root_ad, 22, -102)
