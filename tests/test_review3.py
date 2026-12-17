@@ -25,8 +25,10 @@ def test_long_rules_list_fits_in_one_message():
         core.db.execute("INSERT INTO rules(text,created) VALUES(?,0)", (f"Правило {i} " + "очень длинное " * 20,))
     core.db.commit()
     text, rows = core.rules_view()
-    assert len(text) < 4096 and "Показаны 40 из 120" in text
-    assert sum(p.startswith("m:del:") for row in rows for _, p in row) <= 40
+    shown = sum(p.startswith("m:del:") for row in rows for _, p in row)
+    assert 0 < shown < 40 and f"Показаны {shown} из 120" in text
+    assert len(text.encode("utf-16-le")) // 2 <= 4000
+    assert text.count("очень длинное ") == shown * 20
     assert sum(len(row) for row in rows) <= 100  # вместе с навигацией
 
 

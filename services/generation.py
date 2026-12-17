@@ -85,7 +85,7 @@ async def generate_post(photo: str, description: str, prev: str | None = None,
         core.LLM_STATE.update(err=time.time(), msg=f"{type(e).__name__}: {core.err(e)}")
         raise
     if len(out.encode("utf-16-le")) // 2 > min(core.MAX_POST_CHARS, 3900):
-        raise RuntimeError("Нейросеть вернула слишком длинный пост. Попробуйте ещё раз или сократите описание.")
+        raise core.IncompleteGeneration("Нейросеть вернула слишком длинный пост. Сократите описание перед повтором.")
     core.LLM_STATE["ok"] = time.time()
     return out
 
@@ -153,7 +153,7 @@ async def _claude(system: str, text: str, b64: str | None) -> str:
     # первым блоком может прийти не текст: собираем все текстовые
     out = "".join(getattr(b, "text", "") for b in r.content if getattr(b, "type", "text") == "text").strip()
     if not out:
-        raise RuntimeError("Нейросеть вернула пустой ответ")
+        raise core.IncompleteGeneration("Нейросеть вернула пустой ответ")
     return out
 
 
@@ -207,14 +207,21 @@ async def chat_completion(payload: dict[str, Any], *, max_tokens: int = 1000, in
             raise core.PermanentGeneration(f"Нейросеть отклонила запрос ({r.status_code}){detail}")
         raise core.AmbiguousGeneration(
             f"Нейросеть вернула {r.status_code}; результат и оплата неизвестны. Автоматический повтор остановлен.")
-    choice = (r.json().get("choices") or [{}])[0]
+    try:
+        data = r.json()
+    except ValueError as exc:
+        raise core.AmbiguousGeneration("Нейросеть вернула повреждённый ответ. Проверьте расходы перед повтором.") from exc
+    choices = data.get("choices") if isinstance(data, dict) else None
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise core.AmbiguousGeneration("Получен пустой или некорректный ответ. Проверьте расходы перед повтором.")
+    choice = choices[0]
     if choice.get("finish_reason") == "length":
         raise core.IncompleteGeneration("Ответ нейросети оборван по лимиту токенов. Повторите генерацию вручную или сократите описание.")
-    msg = choice.get("message") or {}
-    out = (msg.get("content") or "").strip()
-    if not out:
-        raise RuntimeError("Нейросеть вернула пустой ответ (для «рассуждающих» моделей смените MODEL)")
-    return out
+    msg = choice.get("message")
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if not isinstance(content, str) or not content.strip():
+        raise core.IncompleteGeneration("Нейросеть вернула пустой ответ. Проверьте модель и лимит ответа.")
+    return content.strip()
 
 
 async def generate_options(*args, previous=None, **kwargs):
@@ -230,13 +237,14 @@ async def generate_options(*args, previous=None, **kwargs):
                 request["prev"] = previous[model]
             post = await core.generate_post(*args, **request)
             if len(c["models"]) > 1 and len(post.encode("utf-16-le")) // 2 > 3500:
-                raise ValueError("Слишком длинный вариант для сравнения")
+                raise core.IncompleteGeneration("Слишком длинный вариант для сравнения")
             return {"model": model, "post": post}
         except Exception as e:
             if model in openai_direct.PROFILES:
                 # У OpenAI один вариант. Сохраняем класс ошибки для очереди и запрета автоповтора.
                 raise
             return {"model": model, "error": core.err(e)[:120],
+                    "permanent": isinstance(e, core.PermanentGeneration),
                     "incomplete": isinstance(e, core.IncompleteGeneration),
                     "ambiguous": isinstance(e, core.AmbiguousGeneration)}
         finally:
@@ -246,7 +254,10 @@ async def generate_options(*args, previous=None, **kwargs):
         if any(o.get("ambiguous") for o in options):
             raise core.AmbiguousGeneration("Нет готового поста: результат одного из запросов неизвестен. Повторите обработку вручную после проверки расходов.")
         if any(o.get("incomplete") for o in options):
-            raise core.IncompleteGeneration("Нет готового поста: нейросеть оборвала ответ. Повторите обработку вручную или сократите описание.")
+            raise core.IncompleteGeneration("Нет готового поста. Проверьте лимит ответа и описание перед ручным повтором.")
+        if any(o.get("permanent") for o in options):
+            # A queue retry resends the entire group, including already rejected requests.
+            raise core.PermanentGeneration("Нет готового поста. Проверьте доступ к выбранным моделям перед повтором.")
         raise RuntimeError("Ни одна модель не подготовила пост. Проверьте баланс и доступность моделей.")
     return comparison.Options(options)
 

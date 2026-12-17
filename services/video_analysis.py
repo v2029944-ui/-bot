@@ -231,15 +231,18 @@ def _checkpoint(path, entry):
         temp.replace(path)
 
 
-def accept_video(caption_ok, source_key):
+def auto_version():
+    return _revision(_selection()[1]) if mode() == "auto" else ""
+
+
+def accept_video(caption_ok, source_key, version):
     """Фиксируем приём до скачивания. Повтор очереди не должен заново требовать подпись."""
     receipt = max_queue.cache_dir(source_key) / "video-mode.json" if source_key else None
     if receipt and receipt.exists():
         return True
-    automatic = mode() == "auto"
-    if not caption_ok and not automatic:
+    if not caption_ok and not version:
         return False
-    _checkpoint(receipt, {"version": _revision(_selection()[1]) if automatic else ""})
+    _checkpoint(receipt, {"version": version})
     return True
 
 

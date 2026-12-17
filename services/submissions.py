@@ -110,6 +110,62 @@ async def resume_submission(adapter: core.Adapter, source_key: str | None):
     return d["id"]
 
 
+async def _generate_once(source_key, *args, **kwargs):
+    """Отделяем платный запрос от повторяемого сохранения черновика."""
+    queue = spaces.queue_db()
+    identity = (source_key, spaces.active_id())
+    row = source_key and queue.execute(
+        "SELECT generation FROM max_inbox WHERE event_key=? AND space_id=?", identity).fetchone()
+    if not row:
+        return await core.generate_options(*args, **kwargs)
+    if row["generation"] == "sending":
+        raise core.AmbiguousGeneration("Генерация прервалась. Проверьте расходы перед повтором.")
+    if row["generation"]:
+        saved = json.loads(row["generation"])
+        return comparison.Options(saved) if isinstance(saved, list) else saved
+
+    def checkpoint(expected, value):
+        try:
+            changed = queue.execute(
+                """UPDATE max_inbox SET generation=? WHERE event_key=? AND space_id=?
+                   AND generation=? AND state IN ('processing','pending')""", (value, *identity, expected))
+            if changed.rowcount != 1:
+                raise core.AmbiguousGeneration("Состояние материала изменилось. Проверьте очередь.")
+            queue.commit()
+        except BaseException:
+            queue.rollback()
+            raise
+
+    checkpoint("", "sending")
+    try:
+        post = await core.generate_options(*args, **kwargs)
+    except (core.AmbiguousGeneration, core.IncompleteGeneration, core.PermanentGeneration):
+        raise  # Только явный ручной повтор может снять отметку.
+    except Exception:
+        checkpoint("sending", "")  # Временный отказ, например HTTP 429.
+        raise
+    # При отмене задачи или сбое записи остаётся sending. После перезапуска
+    # неопределённый результат не приводит к автоматической повторной оплате.
+    saved = post.options if isinstance(post, comparison.Options) else post
+    checkpoint("sending", json.dumps(saved, ensure_ascii=False))
+    return post
+
+
+def _save_draft(adapter, author_id, author_name, text, preview, post, source_key, analyses, *, video="", media=None):
+    selection = comparison.draft_selection(post)
+    try:
+        cur = core.db.execute(
+            """INSERT INTO drafts(platform,author_id,author_name,source_text,photo,video,media,post,created,source_key,
+                                  video_analysis,candidates,selected_model) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (adapter.name, author_id, author_name, text, preview, video, json.dumps(media or [], ensure_ascii=False),
+             post, time.time(), source_key, analyses, selection["candidates"], selection["selected_model"]))
+        core.db.commit()
+        return cur.lastrowid
+    except BaseException:
+        core.db.rollback()
+        raise
+
+
 async def _submit(adapter: core.Adapter, author_id: str, author_name: str, text: str, photo_bytes: bytes,
                   kind: str = "photo", filename: str = "", source_key: str | None = None):
     if (existing := await core.resume_submission(adapter, source_key)) is not None:
@@ -124,23 +180,12 @@ async def _submit(adapter: core.Adapter, author_id: str, author_name: str, text:
             Path(filename).unlink(missing_ok=True)
     try:
         await core._check_rate(adapter, author_id, author_name, source_key)  # лимит считаем только за валидные файлы
-    except BaseException:
-        rm()
-        raise
-    try:
         analyses, notes = await video_analysis.prepare([{"type": "video", "path": vpath}] if vpath else [], source_key)
-        post = await core.generate_options(path, text, video=bool(vpath), video_notes=notes)
+        post = await _generate_once(source_key, path, text, video=bool(vpath), video_notes=notes)
+        did = _save_draft(adapter, author_id, author_name, text, path, post, source_key, analyses, video=vpath)
     except BaseException:  # в том числе отмена при остановке: иначе файлы висят на диске навсегда
         rm()
         raise
-    cur = core.db.execute(
-        """INSERT INTO drafts(platform,author_id,author_name,source_text,photo,video,post,created,source_key,video_analysis)
-           VALUES(?,?,?,?,?,?,?,?,?,?)""",
-        (adapter.name, author_id, author_name, text, path, vpath, post, time.time(), source_key, analyses))
-    core.db.commit()
-    did = cur.lastrowid
-    if isinstance(post, comparison.Options):
-        core._set(did, **comparison.draft_selection(post))
     d = core.get(did)
     sent, last = await core._send_draft(d, did, post, adapter)
     if not sent:  # иначе черновик-сирота: в базе есть, никто не видел
@@ -179,15 +224,8 @@ async def _submit_album(adapter, author_id, author_name, text, items, source_key
         preview = await resources.media(core.album_preview, media, discard=discard_media)
         files.add(preview)
         analyses, notes = await video_analysis.prepare(media, source_key)
-        post = await core.generate_options(preview, text, media=media, video_notes=notes)
-        cur = core.db.execute(
-            """INSERT INTO drafts(platform,author_id,author_name,source_text,photo,media,post,created,source_key,video_analysis)
-               VALUES(?,?,?,?,?,?,?,?,?,?)""",
-            (adapter.name, author_id, author_name, text, preview, json.dumps(media), post, time.time(), source_key, analyses))
-        core.db.commit()
-        did = cur.lastrowid
-        if isinstance(post, comparison.Options):
-            core._set(did, **comparison.draft_selection(post))
+        post = await _generate_once(source_key, preview, text, media=media, video_notes=notes)
+        did = _save_draft(adapter, author_id, author_name, text, preview, post, source_key, analyses, media=media)
         sent, last = await core._send_draft(core.get(did), did, post, adapter)
         if not sent:
             if source_key:
