@@ -107,7 +107,10 @@ db.execute("""CREATE TABLE IF NOT EXISTS max_inbox (
     attempts INTEGER DEFAULT 0, next_try REAL DEFAULT 0, created REAL,
     error TEXT DEFAULT '')""")
 schema.add_columns(db, "max_inbox", ("rate_counted INTEGER DEFAULT 0", "space_id INTEGER DEFAULT 0",
-                                     "generation TEXT NOT NULL DEFAULT ''", "retry_version INTEGER NOT NULL DEFAULT 0"))
+                                     "generation TEXT NOT NULL DEFAULT ''", "retry_version INTEGER NOT NULL DEFAULT 0",
+                                     "cache_retry_at REAL DEFAULT 0"))
+db.execute("""CREATE INDEX IF NOT EXISTS max_inbox_cache ON max_inbox(state,cache_retry_at,created)
+              WHERE cache_retry_at IS NOT NULL""")
 db.execute("CREATE INDEX IF NOT EXISTS max_inbox_work ON max_inbox(state,next_try,created)")
 db.execute("""CREATE TABLE IF NOT EXISTS rate_events (
     platform TEXT, uid TEXT, created REAL, source_key TEXT)""")
@@ -156,6 +159,7 @@ class Adapter:
         return False
 
 
+STALE_DRAFT_NOTICE = "Это устаревший вариант. Используйте последнее сообщение с постом."
 ADAPTERS: MutableMapping[str, Adapter] = {}
 
 

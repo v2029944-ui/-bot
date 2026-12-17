@@ -1,5 +1,6 @@
 """Прямые запросы к OpenAI Responses API. Адрес и ключ отделены от LLM_BASE_URL."""
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -111,7 +112,7 @@ async def post(profile: str, system: str, text: str, b64: str | None) -> str:
         return _answer(await _request(client, "responses", json=payload), video=False)
 
 
-async def summarize_video(path: Path, prompt: str) -> str:
+async def summarize_video(path: Path, prompt: str, *, preflight: Callable[[], None] | None = None) -> str:
     """Передаём уже подготовленный MP4 со звуком. Исходный файл черновика остаётся на месте."""
     if not 0 < path.stat().st_size <= core.MAX_VIDEO_BYTES:
         raise core.BadImage("Проверьте размер ролика перед разбором.")
@@ -130,6 +131,8 @@ async def summarize_video(path: Path, prompt: str) -> str:
                 {"type": "input_text", "text": "Изучи кадры и послушай звук с помощью video_read. " + prompt},
             ])
             payload["tools"] = [{"type": "video_read", "execution": "server"}]
+            if preflight is not None:
+                preflight()
             return _answer(await _request(client, "responses", json=payload), video=True)
         finally:
             try:

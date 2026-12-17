@@ -23,7 +23,7 @@ import max_
 import max_queue
 import resources
 import spaces
-from services import video_analysis
+from services import openai_direct, video_analysis
 
 
 def pick(adapter, option, uid="5"):
@@ -35,6 +35,55 @@ def pick(adapter, option, uid="5"):
         text, rows = run(core.on_menu(adapter, uid, button(rows, "m:video_mode_confirm:")))
     assert video_analysis.mode() == option
     return text, rows
+
+
+def test_economy_while_uploading(mx, dual, mp4, llm, monkeypatch):
+    # После смены режима удаляем загруженный файл без нового платного запроса.
+    pick(mx, "auto")
+    original = openai_direct._request
+
+    async def change_mode(client, endpoint, **kwargs):
+        result = await original(client, endpoint, **kwargs)
+        if endpoint == "files":
+            await core.on_menu(mx, "5", "m:video_mode_set:" +
+                               video_analysis._revision(video_analysis._selection()[1]) + ":economy")
+            assert video_analysis.mode() == "economy"
+        return result
+
+    monkeypatch.setattr(openai_direct, "_request", change_mode)
+    did = run(core.submit(mx, "9", "Тест", "Описание ролика", mp4, kind="video", source_key="during-upload"))
+    assert did and video_analysis.mode() == "economy"
+    assert "Проверили насос." not in llm.calls[-1]["text"]
+    assert [r.url.path for r in dual] == ["/v1/files", "/v1/files/file-test"]
+
+
+@pytest.mark.parametrize("broken", ["oversize", 404, 503, "timeout", 401, 429])
+def test_video_rendition_fallback_respects_authorization_and_rate_limits(adapter, monkeypatch, broken):
+    async def details(*args, **kw):
+        return {"urls": {"mp4_1080": "https://example.test/high", "mp4_720": "https://example.test/low"}}
+
+    requested = []
+    original = httpx.AsyncClient
+
+    def respond(req):
+        requested.append(req.url.path)
+        if req.url.path == "/low":
+            return httpx.Response(200, content=b"clip")
+        if broken == "oversize":
+            return httpx.Response(200, content=b"x" * 25)
+        if broken == "timeout":
+            raise httpx.ReadTimeout("timeout", request=req)
+        return httpx.Response(broken)
+
+    monkeypatch.setattr(adapter, "call", details)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(respond), **kw))
+    download = adapter._download_inner({"payload": {"token": "clip"}}, 20, "video")
+    if broken in (401, 429):
+        with pytest.raises(httpx.HTTPStatusError):
+            run(download)
+        assert requested == ["/high"]
+    else:
+        assert run(download) == b"clip" and requested == ["/high", "/low"]
 
 
 def test_first_draft_has_astra_summary_and_single_post_request(mx, mp4, dual):

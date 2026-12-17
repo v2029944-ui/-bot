@@ -386,6 +386,11 @@ async def _read(path, model, version, entry):
 
 async def _summarize(path, model):
     version = _revision(_selection()[1])
+
+    def check_selection():
+        if not available() or version != _revision(_selection()[1]):
+            raise core.PermanentGeneration(CHANGED)
+
     if model != openai_direct.ASTRA:
         if not comparison.budget_provider():
             raise core.PermanentGeneration("Для этой модели разбора нужен AITunnel.")
@@ -397,10 +402,9 @@ async def _summarize(path, model):
             payload["reasoning_effort"] = "minimal"
     async with resources.slot("llm", 3):
         # Подготовка MP4 и ожидание общего лимита LLM тоже могут занять время.
-        if not available() or version != _revision(_selection()[1]):
-            raise core.PermanentGeneration(CHANGED)
+        check_selection()
         if model == openai_direct.ASTRA:
-            return (await openai_direct.summarize_video(Path(path), PROMPT))[:SUMMARY_CHARS]
+            return (await openai_direct.summarize_video(Path(path), PROMPT, preflight=check_selection))[:SUMMARY_CHARS]
         return (await chat_completion(payload, max_tokens=800, include_error_detail=False))[:SUMMARY_CHARS]
 
 

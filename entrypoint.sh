@@ -5,7 +5,8 @@
 APP="${APP_DIR:-/app}"
 CODE="${CODE_DIR:-$APP/code}"
 DATA="${DATA_DIR:-$APP/data}"
-STAMP="${REQ_STAMP:-/opt/requirements.sha}"
+RUNTIME="${BOT_RUNTIME_DIR:-$APP/runtime}"
+export PATH="$RUNTIME/current/bin:$PATH"
 export CODE_DIR="$CODE" DATA_DIR="$DATA"
 
 if [ -z "${GITHUB_REPO:-}" ]; then
@@ -27,8 +28,21 @@ sync_requirements() {
   new=$(for req in requirements.txt requirements.lock requirements-dev.txt requirements-dev.lock; do
     if [ -f "$CODE/$req" ]; then cat "$CODE/$req"; fi
   done | sha256sum | cut -d' ' -f1)
-  old=$(cat "$STAMP" 2>/dev/null)
-  if [ -n "$new" ] && [ "$new" != "$old" ]; then
+  [ -n "$new" ] || return 1
+  mkdir -p "$RUNTIME" || return 1
+  case "$(readlink "$RUNTIME/current")" in
+    a) slot=b ;;
+    b|"") slot=a ;;
+    *) echo "Неизвестное окружение Python."; return 1 ;;
+  esac
+  if [ -x "$RUNTIME/current/bin/python" ] && [ -f "$RUNTIME/current/requirements.sha" ] &&
+     [ "$(cat "$RUNTIME/current/requirements.sha")" = "$new" ]; then
+    return 0
+  fi
+  target="$RUNTIME/$slot"
+  # A failed install cannot alter the active slot. Rollback reuses its previous slot.
+  if [ ! -x "$target/bin/python" ] || [ ! -f "$target/requirements.sha" ] ||
+     [ "$(cat "$target/requirements.sha")" != "$new" ]; then
     echo "Обновляю библиотеки…"
     req="$CODE/requirements.txt"
     hash_flag=""
@@ -39,17 +53,16 @@ sync_requirements() {
       req="$CODE/requirements.lock"
       hash_flag="--require-hashes"
     fi
-    if pip install --no-cache-dir -q ${hash_flag:+"$hash_flag"} -r "$req"; then
-      echo "$new" > "$STAMP"
-    else
-      # pip may already have changed part of the environment before failing.
-      # Invalidate the stamp so rollback reinstalls its own requirements.
-      rm -f "$STAMP"
-      echo "Не удалось обновить библиотеки; запуск нового кода отменён."
+    if ! python -m venv --clear "$target" ||
+       ! "$target/bin/pip" install --no-cache-dir -q pip==26.3 ||
+       ! "$target/bin/pip" install --no-cache-dir -q ${hash_flag:+"$hash_flag"} -r "$req" ||
+       ! "$target/bin/pip" check; then
+      echo "Не удалось обновить библиотеки. Запуск нового кода отменён."
       return 1
     fi
+    echo "$new" > "$target/requirements.sha" || return 1
   fi
-  return 0
+  ln -sfn "$slot" "$RUNTIME/next" && mv -Tf "$RUNTIME/next" "$RUNTIME/current"
 }
 
 cd "$CODE" || exit 1
