@@ -73,6 +73,22 @@ def test_status_shows_handoff_failures_and_notice_problems(monkeypatch):
     run(scenario())
 
 
+def test_status_keeps_error_count_and_examples_together_during_balance_query(monkeypatch):
+    max_actions.stage_material_failure("before", "5", "m5", 0, 1, 3, "BEFORE_BALANCE")
+    core.db.commit()
+
+    async def balance():
+        core.db.execute("DELETE FROM max_handoff_failures WHERE event_key='before'")
+        max_actions.stage_material_failure("after", "6", "m6", 0, 2, 1, "AFTER_BALANCE")
+        core.db.commit()
+        return "Баланс получен"
+
+    monkeypatch.setattr(core, "aitunnel_balance", balance)
+    text = run(core.status_text(FakeAdapter("max", admins=("5",))))
+    assert "Баланс получен" in text
+    assert "BEFORE_BALANCE" in text and "AFTER_BALANCE" not in text
+
+
 def test_notice_failure_classification_distinguishes_safe_retry_and_unknown():
     import httpx
 

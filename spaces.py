@@ -42,6 +42,7 @@ OPEN: dict[int, Any] = {}
 ACTIVE: Counter[int] = Counter()
 WAITING_CREATE: set[str] = set()
 WAITING_MEMBER: set[tuple[int, str]] = set()
+_MENU_INPUTS = ("WAITING", "WAITING_EDIT", "WAITING_REJECT", "WAITING_MEDIA", "footer_waiting")
 
 
 class Mapping(MutableMapping):
@@ -409,45 +410,58 @@ def resolve_legacy_submission(message):
         route_submission(message)
 
 
-def for_user(uid, continue_input=False):
-    uid = str(uid)
-    management = management_only()
-    owner = root().db.execute("SELECT id FROM workspaces WHERE owner=?", (uid,)).fetchone()
-    if not owner and root().owner == uid and not management:
-        owner = {"id": 0}
-    selected = root().db.execute("SELECT sid FROM workspace_routes WHERE uid=?", (str(uid),)).fetchone()
-    if owner:
-        if continue_input and selected:
-            sid = selected["sid"]
-            import core
-            if sid == 0:
-                memory, rules = root().memories, getattr(core.WAITING_RULE, "root", core.WAITING_RULE)
-                allowed = _root_allows(uid)
-            elif sid in OPEN:
-                memory, rules = OPEN[sid].memory, OPEN[sid].waiting_rule
-                allowed = uid in memory["ADAPTERS"]["max"].allowed
-            else:
-                memory, rules, allowed = {}, set(), False
-            key = ("max", uid)
-            pending = any(key in memory.get(name, {}) for name in
-                          ("WAITING", "WAITING_EDIT", "WAITING_REJECT", "WAITING_MEDIA", "footer_waiting"))
-            workspace_form = sid == 0 and global_admin(uid) and (
-                uid in WAITING_CREATE or settings_state().get(key, {}).get("waiting"))
-            if allowed and (pending or key in rules or (sid, uid) in WAITING_MEMBER or workspace_form):
-                return sid
-        return owner["id"]
-    if selected and archived_selection(uid):
-        return 0
-    if selected and selected["sid"] == 0 and _root_allows(uid) and (not management or global_admin(uid)):
-        return 0
-    if selected and selected["sid"] in OPEN and str(uid) in OPEN[selected["sid"]].memory["ADAPTERS"]["max"].allowed:
-        return selected["sid"]
+def _can_resume_input(uid, sid):
+    """Незавершённый ввод меняет маршрут владельца только пока доступ к команде открыт."""
+    key = ("max", uid)
+    if sid == 0:
+        if not _root_allows(uid):
+            return False
+        if global_admin(uid) and (uid in WAITING_CREATE or settings_state().get(key, {}).get("waiting")):
+            return True
+        space = root_context()
+    else:
+        space = OPEN.get(sid)
+        if space is None or uid not in space.memory["ADAPTERS"]["max"].allowed:
+            return False
+    return (any(key in space.memory.get(name, {}) for name in _MENU_INPUTS)
+            or key in space.waiting_rule or (sid, uid) in WAITING_MEMBER)
+
+
+def _member_route(uid, selected, management):
+    if selected is not None:
+        if archived_selection(uid):
+            return 0
+        if selected == 0 and _root_allows(uid) and (not management or global_admin(uid)):
+            return 0
+        if selected in OPEN and uid in OPEN[selected].memory["ADAPTERS"]["max"].allowed:
+            return selected
     if global_admin(uid):
         return 0
     for sid, space in OPEN.items():
-        if str(uid) in space.memory["ADAPTERS"]["max"].allowed:
+        if uid in space.memory["ADAPTERS"]["max"].allowed:
             return sid
     return 0
+
+
+def for_user(uid, continue_input=False):
+    """Новый материал владельца идёт в свою команду, ответ на форму — в место её открытия."""
+    uid = str(uid)
+    management = management_only()
+    db = root().db
+    owner = db.execute("SELECT id FROM workspaces WHERE owner=?", (uid,)).fetchone()
+    home = owner["id"] if owner else None
+    if home is None and root().owner == uid and not management:
+        home = 0
+    if home is not None and not continue_input:
+        return home
+
+    route = db.execute("SELECT sid FROM workspace_routes WHERE uid=?", (uid,)).fetchone()
+    selected = route["sid"] if route else None
+    if home is None:
+        return _member_route(uid, selected, management)
+    if selected is not None and _can_resume_input(uid, selected):
+        return selected
+    return home
 
 
 @contextmanager
@@ -465,7 +479,7 @@ def clear_menu_input(uid):
     import core
     key = ("max", uid)
     for memory in [root().memories, *(s.memory for s in OPEN.values())]:
-        for name in ("WAITING", "WAITING_EDIT", "WAITING_REJECT", "WAITING_MEDIA", "footer_waiting"):
+        for name in _MENU_INPUTS:
             memory[name].pop(key, None)
     getattr(core.WAITING_RULE, "root", core.WAITING_RULE).discard(key)
     for space in OPEN.values():
