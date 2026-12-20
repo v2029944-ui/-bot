@@ -135,9 +135,12 @@ async def receive(adapter, uid, waiting, attachments, source_key):
         for slot, att in enumerate(attachments):
             kind = att["type"]
             limit = core.MAX_VIDEO_INPUT_BYTES if kind == "video" else core.MAX_PHOTO_BYTES
-            data = await max_queue.download(adapter, att, min(limit, core.MAX_ALBUM_BYTES - total), kind, source_key, slot)
+            if len(attachments) > 1:
+                limit = min(limit, core.MAX_ALBUM_BYTES - total)
+            data = await max_queue.download(adapter, att, limit, kind, source_key, slot)
             total += len(data)
             item = await prepare_attachment({"type": kind, "data": data})
+            del data
             new_files.update((item["path"], item["preview"]))
             prepared.append(item)
         if index is None:

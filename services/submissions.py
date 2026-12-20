@@ -174,17 +174,15 @@ async def _submit(adapter: core.Adapter, author_id: str, author_name: str, text:
         vpath, path = await resources.media(core.save_video, photo_bytes, filename, discard=discard_media)
     else:
         vpath, path = "", await resources.media(core.save_photo, photo_bytes, discard=discard_media)  # BadImage — файл не картинка
-    files = [path, vpath] if vpath else [path]
-    def rm():
-        for filename in files:
-            Path(filename).unlink(missing_ok=True)
+    del photo_bytes
+    files = (path, vpath) if vpath else path
     try:
         await core._check_rate(adapter, author_id, author_name, source_key)  # лимит считаем только за валидные файлы
         analyses, notes = await video_analysis.prepare([{"type": "video", "path": vpath}] if vpath else [], source_key)
         post = await _generate_once(source_key, path, text, video=bool(vpath), video_notes=notes)
         did = _save_draft(adapter, author_id, author_name, text, path, post, source_key, analyses, video=vpath)
     except BaseException:  # в том числе отмена при остановке: иначе файлы висят на диске навсегда
-        rm()
+        discard_media(files)
         raise
     d = core.get(did)
     sent, last = await core._send_draft(d, did, post, adapter)
@@ -193,7 +191,7 @@ async def _submit(adapter: core.Adapter, author_id: str, author_name: str, text:
             raise RuntimeError(f"Не удалось доставить черновик получателям: {core.err(last)}")
         core.db.execute("DELETE FROM drafts WHERE id=?", (did,))
         core.db.commit()
-        rm()
+        discard_media(files)
         raise RuntimeError(f"Не удалось доставить черновик получателям: {core.err(last)}")
     return did
 
@@ -237,5 +235,4 @@ async def _submit_album(adapter, author_id, author_name, text, items, source_key
         return did
     finally:
         if did is None:
-            for path in files:
-                core._unlink(path)
+            discard_media(tuple(files))

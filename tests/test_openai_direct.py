@@ -133,7 +133,8 @@ def test_video_uploaded_for_astra_once_and_deleted_before_rewrite(mx, mp4, dual)
         ("POST", "/v1/files"), ("POST", "/v1/responses"), ("DELETE", "/v1/files/file-test"), ("POST", "/v1/responses")]
     upload = dual[1].content
     assert b"user_data" in upload and b"expires_after[seconds]" in upload and b"3600" in upload
-    assert Path(draft["video"]).read_bytes() in upload and b"video/mp4" in upload
+    assert mp4 in upload and b"video/mp4" in upload
+    assert Path(draft["video"]).is_file()
     body = json.loads(dual[2].content)
     assert body["model"] == ASTRA and body["store"] is False
     assert body["tools"] == [{"type": "video_read", "execution": "server"}]
