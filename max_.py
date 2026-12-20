@@ -2,6 +2,7 @@
 import asyncio
 import contextvars
 import hashlib
+import io
 import json
 import logging
 import os
@@ -1606,12 +1607,13 @@ class Max(core.Adapter):
             length = r.headers.get("content-length", "")
             if length.isascii() and length.isdecimal() and int(length) > limit:
                 raise core.BadImage(f"Файл больше {limit // 1024 // 1024} МБ")
-            buf = bytearray()
+            # Не копируем весь ролик из bytearray в bytes при завершении скачивания.
+            buf = io.BytesIO()
             async for chunk in r.aiter_bytes():
-                buf += chunk
-                if len(buf) > limit:
+                if buf.tell() + len(chunk) > limit:
                     raise core.BadImage(f"Файл больше {limit // 1024 // 1024} МБ")
-        return bytes(buf)
+                buf.write(chunk)
+        return buf.getvalue()
 
     async def answer_callback(self, cb, *, notification="Работаю…"):
         uid = cb["user"]["user_id"]

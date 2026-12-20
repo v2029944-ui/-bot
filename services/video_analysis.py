@@ -19,7 +19,7 @@ import resources
 import spaces
 from services import openai_direct
 from services.generation import chat_completion
-from services.media import draft_attachments
+from services.media import draft_attachments, original_path
 
 MODELS = ("gemini-2.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", openai_direct.ASTRA)
 LABELS = ("Gemini 2.5 Flash-Lite", "Gemini 3.1 Flash-Lite", "Gemini 3.5 Flash-Lite", "OpenAI · GPT-6.3 Astra")
@@ -126,8 +126,10 @@ def mode_menu(parts, uid):
             confirm = f"m:video_mode_confirm:{version}:{token_urlsafe(8)}"
             pending[key] = confirm
             label = LABELS[index] if MODELS[index] == openai_direct.ASTRA else "AITunnel · " + LABELS[index]
+            source = "Для Astra по возможности используется исходный MP4 из MAX с метаданными. " if MODELS[index] == openai_direct.ASTRA else ""
             text = ("Включить автоматический разбор для всех пространств?\n\n"
                     f"Бот отправит в {label} каждый входящий ролик со звуком, включая видео в альбомах. "
+                    f"{source}"
                     "Это платно. Каждый ролик оплачивается отдельно. Подпись к видео станет необязательной.\n\n"
                     f"Сводку и кадры получит {_writer(comparison.default_model())}. Генерация поста оплачивается отдельно. "
                     "Публикацию по-прежнему подтверждает администратор.")
@@ -325,6 +327,8 @@ async def _menu(adapter, uid, draft, videos, analyses, index, revision):
     else:
         post_model = comparison.draft_model(draft.get("selected_model")) or comparison.default_model()
         lines.append(f"Бот отправит выбранный ролик со звуком в {provider} и сохранит сводку.")
+        if MODELS[index] == openai_direct.ASTRA:
+            lines.append("Если доступен совместимый оригинал из MAX, Astra получит его вместе с метаданными. Иначе — копию для публикации.")
         lines.append(f"Затем {_writer(post_model)} получит сводку и перепишет пост. Генерация текста оплачивается отдельно.")
     if any(analyses.get(path, {}).get("state") in ("sending", "unknown") for path in videos.values()):
         lines.append(UNKNOWN)
@@ -404,7 +408,9 @@ async def _summarize(path, model):
         # Подготовка MP4 и ожидание общего лимита LLM тоже могут занять время.
         check_selection()
         if model == openai_direct.ASTRA:
-            return (await openai_direct.summarize_video(Path(path), PROMPT, preflight=check_selection))[:SUMMARY_CHARS]
+            summary = await openai_direct.summarize_video(Path(path), PROMPT, original=original_path(Path(path)),
+                                                         preflight=check_selection)
+            return summary[:SUMMARY_CHARS]
         return (await chat_completion(payload, max_tokens=800, include_error_detail=False))[:SUMMARY_CHARS]
 
 

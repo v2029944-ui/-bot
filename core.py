@@ -197,7 +197,7 @@ CAPTION_ASK = ("📝 К фото или видео нужна короткая �
 
 # ---------- Видео ----------
 MAX_VIDEO_BYTES = int(configuration.number("MAX_VIDEO_MB", "49", 0.001, 49, integer=False) * 1024 * 1024)  # Telegram принимает от бота файлы до 50 МБ
-MAX_VIDEO_INPUT_BYTES = 100 * 1024 * 1024
+MAX_VIDEO_INPUT_BYTES = configuration.number("MAX_VIDEO_INPUT_MB", "100", 1, 200) * 1024 * 1024
 MAX_VIDEO_SEC = configuration.number("MAX_VIDEO_SEC", "180", 1, 3600)
 _VIDEO_EXT = {".mp4", ".mov", ".m4v", ".webm", ".mkv"}
 

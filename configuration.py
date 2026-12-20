@@ -39,6 +39,7 @@ def validate() -> str | None:
         ("PROBATION_SEC", "120", 0, 3600, True),
         ("SHUTDOWN_DRAIN_SEC", "30", 0, 300, False),
         ("MAX_VIDEO_MB", "49", 0.001, 49, False),
+        ("MAX_VIDEO_INPUT_MB", "100", 1, 200, True),
         ("MAX_VIDEO_SEC", "180", 1, 3600, True),
         ("MAX_POST_CHARS", "3900", 1, 3900, True),
     )

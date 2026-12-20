@@ -42,6 +42,10 @@ def _client() -> httpx.AsyncClient:
                              headers={"Authorization": f"Bearer {core.env('OPENAI_API_KEY')}"})
 
 
+class _UploadRejected(core.PermanentGeneration):
+    """Files API однозначно отказал в загрузке до вызова модели."""
+
+
 async def _request(client: httpx.AsyncClient, endpoint: str, **kwargs) -> dict:
     # Не передаём текст HTTP-ошибки в чат. В нём могут быть части ключа и материала.
     try:
@@ -51,6 +55,8 @@ async def _request(client: httpx.AsyncClient, endpoint: str, **kwargs) -> dict:
             raise RuntimeError("Не удалось загрузить видео в OpenAI.") from exc
         raise core.AmbiguousGeneration("Связь с OpenAI прервалась. Проверьте расходы перед повтором.") from exc
     code = response.status_code
+    if endpoint == "files" and code in (413, 415):
+        raise _UploadRejected("OpenAI не принял размер или формат видео.")
     if code == 429:
         raise RuntimeError("OpenAI ограничил запросы (429). Проверьте лимиты и баланс.")
     if 400 <= code < 500 and code != 408:
@@ -112,15 +118,29 @@ async def post(profile: str, system: str, text: str, b64: str | None) -> str:
         return _answer(await _request(client, "responses", json=payload), video=False)
 
 
-async def summarize_video(path: Path, prompt: str, *, preflight: Callable[[], None] | None = None) -> str:
-    """Передаём уже подготовленный MP4 со звуком. Исходный файл черновика остаётся на месте."""
+async def _upload_video(client: httpx.AsyncClient, path: Path, original: Path | None,
+                        preflight: Callable[[], None] | None) -> dict:
+    # Запасной файл допустим только до платного запроса. Не повторяем ошибки сети.
+    fields = {"purpose": "user_data", "expires_after[anchor]": "created_at", "expires_after[seconds]": "3600"}
+    async def upload(video: Path) -> dict:
+        with video.open("rb") as stream:
+            return await _request(client, "files", data=fields, files={"file": ("video.mp4", stream, "video/mp4")})
+
+    if original is not None and original.is_file() and 0 < original.stat().st_size <= core.MAX_VIDEO_INPUT_BYTES:
+        try:
+            return await upload(original)
+        except _UploadRejected:
+            if preflight is not None:
+                preflight()
     if not 0 < path.stat().st_size <= core.MAX_VIDEO_BYTES:
         raise core.BadImage("Проверьте размер ролика перед разбором.")
+    return await upload(path)
+
+
+async def summarize_video(path: Path, prompt: str, *, original: Path | None = None, preflight: Callable[[], None] | None = None) -> str:
+    """Для Astra предпочитаем совместимый исходник. Публикация всегда использует path."""
     async with _client() as client:
-        # Срок жизни ограничен и при потере ответа на загрузку или остановке процесса.
-        fields = {"purpose": "user_data", "expires_after[anchor]": "created_at", "expires_after[seconds]": "3600"}
-        with path.open("rb") as stream:
-            upload = await _request(client, "files", data=fields, files={"file": ("video.mp4", stream, "video/mp4")})
+        upload = await _upload_video(client, path, original, preflight)
         file_id = upload.get("id")
         # ResponseHostedVideoReference допускает до 64 байт, дефис после file необязателен.
         if not isinstance(file_id, str) or not re.fullmatch(r"file[A-Za-z0-9_-]{0,60}", file_id):

@@ -11,6 +11,7 @@ from PIL import Image, ImageDraw, ImageOps, UnidentifiedImageError
 
 import core
 import resources
+from services import openai_direct
 
 
 def caption_ok(text: str | None) -> bool:
@@ -28,16 +29,46 @@ def _ffmpeg() -> str:
         return shutil.which("ffmpeg") or "ffmpeg"
 
 
-def _probe(path: Path) -> tuple[float | None, bool]:
-    """(длительность в секундах, есть ли видеодорожка). ffmpeg -i без выходного файла печатает сведения в stderr."""
+def _inspect(path: Path) -> tuple[float | None, list[str]]:
+    """В образе есть FFmpeg, но нет ffprobe. Не принимаем текст из тегов за дорожки."""
     try:
         p = subprocess.run([core._ffmpeg(), "-nostdin", "-hide_banner", "-protocol_whitelist", "file", "-i", str(path)],
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
     except (subprocess.TimeoutExpired, OSError):
-        return None, False
-    m = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", p.stderr)
+        return None, []
+    m = re.search(r"^  Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", p.stderr, re.MULTILINE)
     dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else None
-    return dur, "Video:" in p.stderr
+    streams = re.findall(r"^  Stream #0:\d+(?:\[.*?\])?(?:\([^)]*\))?: (.+)$", p.stderr, re.MULTILINE)
+    return dur, streams
+
+
+def _probe(path: Path) -> tuple[float | None, bool]:
+    dur, streams = _inspect(path)
+    return dur, any(s.startswith("Video:") for s in streams)
+
+
+def _compatible(streams: list[str]) -> bool:
+    video = [s for s in streams if s.startswith("Video:")]
+    audio = [s for s in streams if s.startswith("Audio:")]
+    return (len(video) == 1 and video[0].startswith("Video: h264 ") and "attached pic" not in video[0]
+            and re.search(r", yuv420p\b", video[0]) is not None
+            and len(audio) <= 1 and all(s.startswith("Audio: aac ") for s in audio))
+
+
+def _original_mp4(path: Path, streams: list[str]) -> bool:
+    # MAX даёт имя video.mp4 независимо от содержимого. Не передаём лишние дорожки.
+    if not all(s.startswith(("Video:", "Audio:")) for s in streams):
+        return False
+    with path.open("rb") as f:
+        header = f.read(12)
+    return header[4:8] == b"ftyp" and header[8:12] in {
+        b"isom", b"iso2", b"iso4", b"iso5", b"iso6", b"mp41", b"mp42", b"avc1", b"M4V ",
+    }
+
+
+def original_path(video: Path) -> Path:
+    """Путь привязан к уникальной версии видео, в том же рабочем пространстве."""
+    return video.with_suffix(".source.mp4")
 
 
 def _contact_sheet(video: Path, times: list[float]) -> str:
@@ -47,7 +78,8 @@ def _contact_sheet(video: Path, times: list[float]) -> str:
         tmp = core.PHOTOS / f"frame_{uuid.uuid4().hex}.jpg"
         try:
             subprocess.run([core._ffmpeg(), "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file",
-                            "-ss", f"{t:.2f}", "-i", str(video), "-frames:v", "1", "-vf", "scale=640:-2", "-y", str(tmp)],
+                            "-ss", f"{t:.2f}", "-threads", "2", "-i", str(video), "-frames:v", "1",
+                            "-vf", "scale=640:-2", "-y", str(tmp)],
                            capture_output=True, timeout=60)
             if tmp.exists() and tmp.stat().st_size:
                 with Image.open(tmp) as im:
@@ -66,7 +98,11 @@ def _contact_sheet(video: Path, times: list[float]) -> str:
     if sheet.width > 1600:
         sheet = sheet.resize((1600, max(1, sheet.height * 1600 // sheet.width)))
     path = core.PHOTOS / f"{uuid.uuid4().hex}.jpg"
-    sheet.save(path, "JPEG", quality=85)
+    try:
+        sheet.save(path, "JPEG", quality=85)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
     return str(path)
 
 
@@ -84,40 +120,63 @@ def save_video(data: bytes, filename: str = "") -> tuple[str, str]:
         path.unlink(missing_ok=True)
 
 
+def _copy_streams(path: Path, output: Path) -> bool:
+    """Перепаковываем в MP4 без потерь. Не публикуем исходные теги и главы."""
+    try:
+        result = subprocess.run([
+            core._ffmpeg(), "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
+            "-protocol_whitelist", "file", "-i", str(path), "-map", "0:v:0", "-map", "0:a:0?",
+            "-map_metadata", "-1", "-map_chapters", "-1", "-c", "copy", "-movflags", "+faststart", "-y", str(output),
+        ], capture_output=True, timeout=60)
+        return result.returncode == 0 and 0 < output.stat().st_size <= core.MAX_VIDEO_BYTES
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+
+
 def _encode_video(path: Path, rotation: str = "") -> tuple[str, str]:
-    dur, has_video = core._probe(path)
-    if dur is None or not has_video:
+    dur, streams = _inspect(path)
+    if not dur or not any(s.startswith("Video:") and "attached pic" not in s for s in streams):
         raise core.BadImage("Не получилось открыть файл — это не видео")
     if dur > core.MAX_VIDEO_SEC:
         raise core.BadImage(f"Видео длиннее {core.MAX_VIDEO_SEC} с")
-    # Уже подготовленное видео поворачиваем в текущем разрешении.
-    filters = rotation or "scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"
     output = core.VIDEOS / f"{uuid.uuid4().hex}.mp4"
+    compatible = not rotation and _compatible(streams)
     try:
-        # Оставляем запас под аудио и контейнер в лимите готового файла.
-        rate = max(32, int(core.MAX_VIDEO_BYTES * 8 * 0.9 / max(1, dur) / 1000) - 128)
-        try:
-            converted = subprocess.run([
-                core._ffmpeg(), "-nostdin", "-hide_banner", "-loglevel", "error",
-                "-protocol_whitelist", "file", "-threads", "2", "-i", str(path),
-                "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
-                "-vf", filters,
-                "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-crf", "23",
-                "-maxrate", f"{rate}k", "-bufsize", f"{rate * 2}k",
-                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
-                "-movflags", "+faststart", "-y", str(output),
-            ], capture_output=True, timeout=300)
-        except (subprocess.TimeoutExpired, OSError) as e:
-            raise core.BadImage("Не получилось подготовить видео для публикации") from e
-        if converted.returncode or not output.exists() or not output.stat().st_size:
-            raise core.BadImage("Не получилось подготовить видео для публикации")
-        if output.stat().st_size > core.MAX_VIDEO_BYTES:
-            raise core.BadImage(f"После обработки видео больше {core.MAX_VIDEO_BYTES // 1024 // 1024} МБ")
+        if not (compatible and path.stat().st_size <= core.MAX_VIDEO_BYTES and _copy_streams(path, output)):
+            _transcode(path, output, dur, rotation)
+        if (compatible and openai_direct.configured() and core.env("LLM_VISION", "1") != "0"
+                and _original_mp4(path, streams)):
+            path.replace(original_path(output))
         times = [dur * 0.15, dur * 0.5, dur * 0.85] if dur > 2 else [0.0]
         return str(output), core._contact_sheet(output, times)
     except BaseException:
-        output.unlink(missing_ok=True)
+        discard_media(str(output))
         raise
+
+
+def _transcode(path: Path, output: Path, dur: float, rotation: str) -> None:
+    # Уже подготовленное видео поворачиваем в текущем разрешении.
+    filters = rotation or "scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"
+    # Оставляем запас под аудио и контейнер в лимите готового файла.
+    rate = max(32, int(core.MAX_VIDEO_BYTES * 8 * 0.9 / max(1, dur) / 1000) - 128)
+    try:
+        converted = subprocess.run([
+            core._ffmpeg(), "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-protocol_whitelist", "file", "-threads", "2", "-i", str(path),
+            "-map", "0:V:0", "-map", "0:a:0?", "-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1",
+            "-vf", filters,
+            "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-crf", "23",
+            "-maxrate", f"{rate}k", "-bufsize", f"{rate * 2}k",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+            "-movflags", "+faststart", "-y", str(output),
+        ], capture_output=True, timeout=300)
+        size = output.stat().st_size
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise core.BadImage("Не получилось подготовить видео для публикации") from exc
+    if converted.returncode or not size:
+        raise core.BadImage("Не получилось подготовить видео для публикации")
+    if size > core.MAX_VIDEO_BYTES:
+        raise core.BadImage(f"После обработки видео больше {core.MAX_VIDEO_BYTES // 1024 // 1024} МБ")
 
 
 def rotate_attachment(kind: str, source: str, direction: str) -> tuple[str, str]:
@@ -153,8 +212,19 @@ def draft_attachments(d: dict) -> list[dict]:
     return []
 
 
+def _with_originals(paths) -> set[str]:
+    files = {p for p in paths if p}
+    for path in list(files):
+        video = Path(path)
+        if re.fullmatch(r"[0-9a-f]{32}\.mp4", video.name):
+            source = original_path(video)
+            if source.is_file():
+                files.add(str(source))
+    return files
+
+
 def discard_media(result):
-    for path in result if isinstance(result, tuple) else (result,):
+    for path in _with_originals(result if isinstance(result, tuple) else (result,)):
         core._unlink(path)
 
 
@@ -172,7 +242,7 @@ def draft_files(d: dict) -> set[str]:
     paths = {d.get("photo"), d.get("video")}
     for item in core.draft_media(d):
         paths.update((item["path"], item["preview"]))
-    return {p for p in paths if p}
+    return _with_originals(paths)
 
 
 def media_kw(d: dict) -> dict:
