@@ -1347,6 +1347,7 @@ def view(page=0, archived=False):
     if archived:
         buttons.append([("← Команды и люди", "m:spaces")])
     else:
+        buttons.append([("👤 Без пространства", "m:unassigned")])
         buttons.extend([[("➕ Создать пространство", "m:space_add")], [("🗃 Архив пространств", "m:spaces_archive")]])
     return "\n".join(lines), buttons
 
