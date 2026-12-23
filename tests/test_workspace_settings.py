@@ -70,6 +70,152 @@ def seed_service_only():
     db.commit()
 
 
+def _contact(ad, uid=77, name="Анна"):
+    run(ad.handle({"update_type": "bot_started", "user": {"user_id": uid, "name": name}}))
+
+
+def _unassigned_button(rows, starts):
+    return next(payload for row in rows for _, payload in row if payload.startswith(starts))
+
+
+def test_unassigned_contact_assignment_via_max_callbacks(runtime, monkeypatch):
+    ad, messages = runtime
+    seed_service_only()
+    sid = create(ad)["id"]
+    other = create(ad, 12, -102)["id"]
+    monkeypatch.setattr(max_.Max, "call", AsyncMock(return_value={}))
+    _contact(ad)
+    run(ad.on_message({"sender": {"user_id": 77, "name": "Анна\nИ.", "username": "anna"},
+                       "recipient": {"chat_type": "dialog"}, "body": {"text": "личный текст"}}))
+    assert spaces.for_user(77) == 0
+    assert not core.is_member(ad, "77")
+    assert not core.db.execute("SELECT 1 FROM drafts").fetchone()
+    assert core.db.execute("SELECT COUNT(*) FROM requests WHERE uid='77'").fetchone()[0] == 1
+
+    def press(payload):
+        run(ad.handle({"update_type": "message_callback", "callback": {
+            "user": {"user_id": 1}, "callback_id": "tap", "payload": "w:0:" + payload,
+        }}))
+        return messages[-1][1:]
+
+    _, rows = press("m:spaces")
+    _, rows = press(_unassigned_button(rows, "m:unassigned"))
+    assert "Анна И." in str(rows) and "личный текст" not in str(rows)
+    text, rows = press(_unassigned_button(rows, "m:unassigned:pick:"))
+    assert "@anna" in text and "77" in text
+    assert "m:unassigned:choose:77:0" not in str(rows)
+    text, rows = press(_unassigned_button(rows, f"m:unassigned:choose:77:{sid}"))
+    assert "Анна" in text and "Компания 11" in text and spaces.for_user(77) == 0
+    confirm = _unassigned_button(rows, "m:unassigned:confirm:")
+    assert "добавлен" in press(confirm)[0]
+    assert "изменился" in press(confirm)[0]
+    assert spaces.for_user(77) == sid
+    assert "77" not in spaces.get(other).memory["ADAPTERS"]["max"].allowed
+    with spaces.enter(spaces.get(sid)):
+        assert core.role_of(core.ADAPTERS["max"], "77") == "member"
+        assert core.db.execute("SELECT name FROM people WHERE uid='77'").fetchone()[0] == "Анна И."
+    assert not core.db.execute("SELECT 1 FROM requests WHERE uid='77'").fetchone()
+    assert sum(uid == "77" and "Вы добавлены" in text for uid, text, _ in messages) == 1
+    assert "Нет людей" in press("m:unassigned")[0]
+
+
+def test_unassigned_private_only_no_access_from_another_workspace(runtime, monkeypatch):
+    ad, _ = runtime
+    seed_service_only()
+    sid = create(ad)["id"]
+    _contact(ad, 1)
+    _contact(ad, 11)
+    run(ad.on_message({"sender": {"user_id": 100}, "recipient": {"chat_type": "chat"}}))
+    run(ad.on_message({"sender": {"user_id": 101, "is_bot": True}}))
+    monkeypatch.setenv("ACCESS_REQUESTS", "0")
+    _contact(ad, 102)
+    assert not core.db.execute("SELECT 1 FROM requests").fetchone()
+    monkeypatch.setenv("ACCESS_REQUESTS", "1")
+    _contact(ad)
+    assert run(core.on_menu(ad, "77", "m:unassigned"))[1] is None
+    with spaces.enter(spaces.get(sid)):
+        for actor in ("1", "11"):
+            assert run(core.on_menu(core.ADAPTERS["max"], actor, "m:unassigned"))[1] is None
+    for payload in ("m:unassigned:choose:77:0", "m:unassigned:choose:78:1",
+                    "m:unassigned:pick:77:-1", "m:unassigned:confirm:garbage"):
+        assert "изменился" in run(core.on_menu(ad, "1", payload))[0]
+
+
+@pytest.mark.parametrize("case", ["assigned", "archive", "cancel", "other_admin"])
+def test_unassigned_revalidates_confirmation(runtime, case):
+    ad, _ = runtime
+    seed_service_only()
+    sid = create(ad)["id"]
+    _contact(ad)
+    _, rows = run(core.on_menu(ad, "1", f"m:unassigned:choose:77:{sid}"))
+    confirm = _unassigned_button(rows, "m:unassigned:confirm:")
+    space = spaces.get(sid)
+    actor = "1"
+    if case == "assigned":
+        with spaces.enter(space):
+            core._add_person(core.ADAPTERS["max"], "77", "Добавили вручную", "member")
+    elif case == "archive":
+        core.db.execute("DELETE FROM workspaces WHERE id=?", (sid,))
+        core.db.commit()
+    elif case == "cancel":
+        run(core.on_menu(ad, "1", "m:unassigned"))
+    else:
+        ad.global_admins = ["1", "2"]
+        ad.admins = ["1", "2"]
+        actor = "2"
+    assert "изменился" in run(core.on_menu(ad, actor, confirm))[0]
+    row = space.db.execute("SELECT name FROM people WHERE uid='77'").fetchone()
+    assert (row["name"] if row else None) == ("Добавили вручную" if case == "assigned" else None)
+
+
+def test_unassigned_pagination_and_empty_team_list(runtime):
+    ad, _ = runtime
+    seed_service_only()
+    for uid in range(20, 31):
+        _contact(ad, uid)
+    _, rows = run(core.on_menu(ad, "1", "m:unassigned"))
+    _, page = run(core.on_menu(ad, "1", _unassigned_button(rows, "m:unassigned:1")))
+    assert "m:unassigned:0" in str(page)
+    text, choices = run(core.on_menu(ad, "1", _unassigned_button(page, "m:unassigned:pick:")))
+    assert "создайте" in text and "m:space_add" in str(choices)
+
+
+def test_unassigned_normal_mode_reuses_pending_request(runtime):
+    ad, _ = runtime
+    _contact(ad)
+    _, rows = run(core.on_menu(ad, "1", "m:unassigned"))
+    assert "m:unassigned:pick:77" in str(rows)
+    _, rows = run(core.on_menu(ad, "1", "m:unassigned:choose:77:0"))
+    run(core.on_menu(ad, "1", _unassigned_button(rows, "m:unassigned:confirm:")))
+    assert core.role_of(ad, "77") == "member"
+    assert not core.db.execute("SELECT 1 FROM requests").fetchone()
+
+
+def test_unassigned_reopening_primary_accepts_a_regular_request(runtime):
+    ad, _ = runtime
+    seed_service_only()
+    _contact(ad)
+    core.db.execute("DELETE FROM settings WHERE key='root_management_only'")
+    core.db.commit()
+    _contact(ad)
+    assert core.db.execute("SELECT status FROM requests WHERE uid='77'").fetchone()[0] == "pending"
+    assert not core.is_member(ad, "77")
+
+
+def test_unassigned_message_only_and_failed_welcome(runtime, monkeypatch):
+    ad, _ = runtime
+    seed_service_only()
+    sid = create(ad)["id"]
+    run(ad.on_message({"sender": {"user_id": 77}, "recipient": {"chat_type": "dialog"},
+                       "body": {"text": "Привет"}}))
+    _, rows = run(core.on_menu(ad, "1", f"m:unassigned:choose:77:{sid}"))
+    confirm = _unassigned_button(rows, "m:unassigned:confirm:")
+    monkeypatch.setattr(max_.Max, "send_menu", AsyncMock(side_effect=RuntimeError("unavailable")))
+    assert "Не удалось доставить" in run(core.on_menu(ad, "1", confirm))[0]
+    assert spaces.for_user(77) == sid
+    assert "изменился" in run(core.on_menu(ad, "1", confirm))[0]
+
+
 @pytest.mark.parametrize("compare_models", [False, True])
 def test_review_card_puts_workspace_name_first_and_links_to_common_inbox(runtime, monkeypatch, compare_models):
     ad, _ = runtime

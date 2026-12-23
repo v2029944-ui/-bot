@@ -26,7 +26,7 @@ import max_queue
 import max_tls
 import post_footer
 import spaces
-from services import publication, review_media, storage, video_analysis
+from services import publication, review_media, storage, unassigned, video_analysis
 from services.people import REVIEW_ALL_BUTTON
 
 log = logging.getLogger("max")
@@ -1375,6 +1375,7 @@ class Max(core.Adapter):
                     if core.is_global_admin(self, uid):
                         await self.send_notice_menu(uid, "Управление ботом", core.menu_for(self, uid))
                     else:
+                        unassigned.remember(self, u["user"])
                         await self.notify(uid, self.WORKSPACE_REQUIRED)
                     return
                 if await self._stranger(uid, u["user"].get("name") or u["user"].get("first_name"),
@@ -1532,6 +1533,8 @@ class Max(core.Adapter):
         if not sender.get("user_id"):
             return
         uid = sender["user_id"]
+        if spaces.in_management_only():
+            unassigned.remember(self, sender)
         if m.get("_workspace_selection_required"):
             return await self.notify(uid, "Прежнее пространство в архиве. Попросите администратора назначить рабочую команду.")
         body = m.get("body") or {}

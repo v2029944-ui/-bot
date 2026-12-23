@@ -172,7 +172,7 @@ async def unknown_user(adapter: core.Adapter, uid, name: str, username: str | No
         return False
     uid = str(uid)
     r = core.db.execute("SELECT status, created FROM requests WHERE platform=? AND uid=?", (adapter.name, uid)).fetchone()
-    if r and time.time() - r["created"] < core.REQ_TTL:
+    if r and r["status"] != "unassigned" and time.time() - r["created"] < core.REQ_TTL:
         return r["status"] == "pending"
     core.db.execute("DELETE FROM requests WHERE status='pending' AND created < ?", (time.time() - core.REQ_TTL,))  # протухшие
     n = core.db.execute("SELECT COUNT(*) FROM requests WHERE platform=? AND status='pending'", (adapter.name,)).fetchone()[0]

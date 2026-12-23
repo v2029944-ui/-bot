@@ -15,13 +15,13 @@ import editor_rules
 import ops
 import post_footer
 import spaces
-from services import monitoring, review, review_media, video_analysis
+from services import monitoring, review, review_media, unassigned, video_analysis
 
 SERVICE_ACTIONS = {"service", "video_model", "video_model_set", *video_analysis.MODE_ACTIONS}
 MANAGEMENT_ACTIONS = {
     "admin", "menu", "status", "check_llm", "inbox", "inretry", "upd", "updgo", "channels",
     "spaces", "space_add", "space", "space_fields", "space_edit", "space_save", "space_check",
-    "spaces_archive", "space_archive", "space_restore", "space_apply", *SERVICE_ACTIONS,
+    "spaces_archive", "space_archive", "space_restore", "space_apply", "unassigned", *SERVICE_ACTIONS,
 }
 COMMON_RULE_ACTIONS = {"common_rules", "common_rules_set", "common_rule_set", "common_add", "common_del",
                        "common_prompt", "common_prompt_edit", "common_prompt_set"}
@@ -231,6 +231,8 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
         return cancel_input(adapter, uid, payload)
     parts = payload.split(":")
     act = parts[1] if len(parts) > 1 else "menu"
+    if act != "unassigned" and spaces.INSTALLED and core.is_global_admin(adapter, uid):
+        unassigned.cancel(uid)
     if act not in video_analysis.MODE_ACTIONS and core.is_global_admin(adapter, uid):
         dialog_state.PendingMap(core.db, "video_auto_confirm").pop((adapter.name, uid), None)
 
@@ -366,6 +368,8 @@ def _menu_page(args):
 
 
 async def _navigation_menu(adapter, uid, act, parts, payload):
+    if act == "unassigned":
+        return await unassigned.menu(adapter, uid, parts[2:])
     if act in SERVICE_ACTIONS:
         return _service_menu(adapter, uid, parts)
     if act == "channels":
