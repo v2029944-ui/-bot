@@ -197,8 +197,12 @@ def test_telegram_failure_is_reported_in_max_and_retry_does_not_duplicate_max(ll
     run(core.submit(mx, "9", "Анна", "Заменили масло и фильтры", png))
     did = draft_id()
     ok, msg = run(core.on_action(mx, "5", "okyes", did, 1))
-    assert not ok and "tg" in msg and len(mx.sent("publish")) == 1  # в MAX вышло, в Telegram нет
-    assert core._parse_marks(core.get(did)["published_to"])["max"] == "done"
+    assert not ok and len(mx.sent("publish")) == 1
+    assert "Не удалось опубликовать в Telegram: таймаут" in msg
+    assert "Уже опубликовано: MAX." in msg
+    assert "проверьте канал" in msg
+    assert core.get(did)["status"] == "pending"
+    assert core._parse_marks(core.get(did)["published_to"]) == {"max": "done", "tg": "unknown"}
     # Обычный повтор требует подтверждения, а подтверждённый не дублирует MAX.
     run(core.on_action(mx, "5", "okyes", did, 1))
     assert len(mx.sent("publish")) == 1 and "оборвалась" in mx.sent("menu")[-1][2]
