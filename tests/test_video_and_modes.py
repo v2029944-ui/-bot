@@ -189,6 +189,7 @@ def test_publish_only_telegram_does_not_poll_and_gets_every_post(llm, png, monke
 def test_telegram_failure_is_reported_in_max_and_retry_does_not_duplicate_max(llm, png):
     class BrokenBot(RecBot):
         async def send_photo(self, *a, **k):
+            self.calls.append(("send_photo", a, k))
             raise RuntimeError("таймаут")
     t = tgmod.Telegram("123456:ABCDEF", "@chan")
     t.bot = BrokenBot()
@@ -197,11 +198,23 @@ def test_telegram_failure_is_reported_in_max_and_retry_does_not_duplicate_max(ll
     run(core.submit(mx, "9", "Анна", "Заменили масло и фильтры", png))
     did = draft_id()
     ok, msg = run(core.on_action(mx, "5", "okyes", did, 1))
-    assert not ok and "tg" in msg and len(mx.sent("publish")) == 1  # в MAX вышло, в Telegram нет
-    assert core._parse_marks(core.get(did)["published_to"])["max"] == "done"
+    assert not ok and len(mx.sent("publish")) == 1
+    assert "Не удалось опубликовать в Telegram: таймаут" in msg
+    assert "Уже опубликовано: MAX." in msg
+    assert "Пост мог всё же выйти — проверьте канал" in msg
+    assert core.get(did)["status"] == "pending"
+    assert core._parse_marks(core.get(did)["published_to"]) == {"max": "done", "tg": "unknown"}
     # Обычный повтор требует подтверждения, а подтверждённый не дублирует MAX.
-    run(core.on_action(mx, "5", "okyes", did, 1))
-    assert len(mx.sent("publish")) == 1 and "оборвалась" in mx.sent("menu")[-1][2]
+    assert [c[0] for c in t.bot.calls] == ["send_photo"]
+    ok, _ = run(core.on_action(mx, "5", "okyes", did, 1))
+    assert not ok and len(mx.sent("publish")) == 1
+    assert [c[0] for c in t.bot.calls] == ["send_photo"]
+    menu = mx.sent("menu")[-1]
+    assert "оборвалась" in menu[2]
+    actions = {action for row in menu[3] for _, action in row}
+    assert f"d:okforce:{did}:1" in actions and f"d:delno:{did}:1" in actions
+    assert f"d:ok:{did}:1" not in actions
+    assert core._parse_marks(core.get(did)["published_to"]) == {"max": "done", "tg": "unknown"}
     t.bot = RecBot()
     assert run(core.on_action(mx, "5", "okforce", did, 1))[0]
     assert len(mx.sent("publish")) == 1
