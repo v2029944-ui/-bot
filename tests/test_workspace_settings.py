@@ -807,12 +807,12 @@ def test_partial_or_unknown_publication_blocks_destination_change(runtime, mark)
     assert space.memory["ADAPTERS"]["max"].channel == "-101"
 
 
-def test_duplicate_owner_or_group_does_not_change_runtime_or_database(runtime):
+def test_duplicate_owner_does_not_change_runtime_or_database(runtime):
     ad, _ = runtime
     row = create(ad)
     create(ad, 22, -102)
     payload = preview(ad, row["id"], "Дубль\n22\n-103\n-")
-    assert "привязаны" in run(core.on_menu(ad, "1", payload))[0]
+    assert "привязан" in run(core.on_menu(ad, "1", payload))[0]
     assert spaces.get(row["id"]).memory["ADAPTERS"]["max"].admins == ["1", "11"]
     saved = spaces.root().db.execute("SELECT * FROM workspaces WHERE id=?", (row["id"],)).fetchone()
     assert spaces.settings_values(saved) == spaces.settings_values(row)
@@ -841,13 +841,13 @@ def test_rename_only_with_existing_main_group_overlap_and_unfinished_publication
     assert space.memory["ADAPTERS"]["max"]._confirmations()[("max", "1")] == ("existing",)
 
 
-def test_edit_max_group_only_explains_main_conflict_and_keeps_form_open(runtime):
+def test_edit_max_group_allows_sharing_and_rejects_duplicates_within_one_list(runtime):
     ad, messages = runtime
     sid = create(ad)["id"]
     root_before = spaces.settings_values(spaces.settings_record(0))
     run(core.on_menu(ad, "1", f"m:space_edit:{sid}:max_channel"))
-    run(core.on_text(ad, "1", "-100"))
-    assert "основном пространстве №0" in messages[-1][1]
+    run(core.on_text(ad, "1", "-100, -100"))
+    assert "дважды" in messages[-1][1]
     assert spaces.settings_state()[("max", "1")]["waiting"]
 
     run(core.on_text(ad, "1", "-102"))
@@ -1016,14 +1016,10 @@ def test_primary_space_adopts_env_members_without_moving_data_and_keeps_global_c
     assert core.is_admin(ad, "33") and spaces.global_admin("1")
 
 
-def test_primary_space_blocks_group_collision_and_partial_publication(runtime):
+def test_primary_space_allows_shared_group_but_blocks_partial_publication(runtime):
     ad, _ = runtime
     create(ad, 11, -101)
-    run(core.on_menu(ad, "1", "m:space_edit:0"))
-    run(core.on_text(ad, "1", "Основное\n1\n-101\n-"))
-    assert spaces.settings_state()[("max", "1")]["waiting"]
-    assert spaces.configured_root(spaces.root().db) is None
-    payload = preview(ad, 0, "Основное\n1\n-100\n-")
+    payload = preview(ad, 0, "Основное\n1\n-101\n-")
     spaces.root().db.execute("INSERT INTO drafts(status,published_to) VALUES('pending','max?')")
     spaces.root().db.commit()
     assert "незавершённая" in run(core.on_menu(ad, "1", payload))[0]
@@ -1093,7 +1089,8 @@ asyncio.run(main.main())
     assert result.returncode == 0, result.stderr
 
 
-def test_restart_uses_saved_primary_settings_when_env_channel_ids_are_empty(runtime, monkeypatch, tmp_path):
+@pytest.mark.parametrize("multiple", [False, True])
+def test_restart_uses_saved_primary_settings_when_env_channel_ids_are_empty(runtime, monkeypatch, tmp_path, multiple):
     import os
     import sqlite3
     import subprocess
@@ -1104,12 +1101,16 @@ def test_restart_uses_saved_primary_settings_when_env_channel_ids_are_empty(runt
     spaces.root().adapters["tg"] = tg.Telegram("123456:ABCDEF", "-200")
     ad.base_employees = ["77", "78"]
     core.refresh_people(ad)
-    child = create(ad, telegram="-201")
-    payload = preview(ad, 0, "Название из базы\n22\n-110\n-")
+    child = create(ad, telegram="-201,-202" if multiple else "-201")
+    channels = "-110,-101" if multiple else "-110"
+    payload = preview(ad, 0, f"Название из базы\n22\n{channels}\n-")
     assert "сохранены" in run(core.on_menu(ad, "1", payload))[0]
     core._remove_person(ad, "77", "Убрали")
     target = sqlite3.connect(tmp_path / "drafts.db")
     spaces.root().db.backup(target)
+    target.execute("CREATE UNIQUE INDEX workspace_max_group ON workspaces(max_channel)")
+    target.execute("CREATE UNIQUE INDEX workspace_tg_group ON workspaces(tg_channel)")
+    target.commit()
     target.close()
     script = '''import asyncio
 import core, main, spaces
@@ -1118,7 +1119,9 @@ core.announce_start = quiet
 main.ops.announce_update_result = quiet
 async def pilot(workers):
     ad = core.ADAPTERS['max']
-    assert ad.channel == '-110'
+    assert ad.channel == 'ROOT_CHANNELS'
+    assert not any(r[1] in ('workspace_max_group', 'workspace_tg_group')
+                   for r in core.db.execute('PRAGMA index_list(workspaces)'))
     assert spaces.root().name == 'Название из базы'
     assert spaces.only_global_admins()
     assert core.role_of(ad, '22') == 'member'
@@ -1126,7 +1129,7 @@ async def pilot(workers):
     assert core.role_of(ad, '77') is None  # stale env must not restore a removed member
     assert core.role_of(ad, '78') == 'member'
     assert 'tg' not in core.ADAPTERS
-    assert spaces.get(CHILD).memory['ADAPTERS']['tg'].channel == '-201'
+    assert spaces.get(CHILD).memory['ADAPTERS']['tg'].channel == 'CHILD_CHANNELS'
     with spaces.enter(spaces.get(CHILD)):
         own = core.ADAPTERS['max']
         assert core.role_of(own, '11') == 'member'
@@ -1134,7 +1137,7 @@ async def pilot(workers):
     assert core.db.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
 main.serve = pilot
 asyncio.run(main.main())
-'''.replace('CHILD', str(child["id"]))
+'''.replace('ROOT_CHANNELS', channels).replace('CHILD_CHANNELS', child["tg_channel"]).replace('CHILD', str(child["id"]))
     env = {**os.environ, "DATA_DIR": str(tmp_path), "MAX_TOKEN": "test-token", "MAX_CHANNEL": "", "TG_CHANNEL": "",
            "MAX_ADMINS": "1", "MAX_EMPLOYEES": "77", "TG_TOKEN": "123456:ABCDEF", "LLM_API_KEY": "test-key",
            "LLM_PROVIDER": "openai", "LLM_BASE_URL": "https://llm.example/v1"}
@@ -1240,9 +1243,10 @@ def test_primary_space_preserves_telegram_username_and_rejects_corrupt_config(ru
     payload = preview(ad, 0, "Основное\n1\n-100\n@CompanyNews")
     assert "сохранены" in run(core.on_menu(ad, "1", payload))[0]
     assert spaces.configured_root(spaces.root().db)["tg_channel"] == "@companynews"
+    monkeypatch.setattr(tg.Telegram, "resolve_channel_id", AsyncMock(return_value="-202"))
     run(core.on_menu(ad, "1", "m:space_add"))
     run(core.on_text(ad, "1", "Дубль\n22\n-101\n@COMPANYNEWS"))
-    assert spaces.root().db.execute("SELECT COUNT(*) FROM workspaces").fetchone()[0] == 0
+    assert spaces.root().db.execute("SELECT tg_channel FROM workspaces WHERE owner='22'").fetchone()[0] == "-202"
     spaces.root().db.execute("UPDATE settings SET value='{}' WHERE key='root_workspace'")
     spaces.root().db.commit()
     with pytest.raises(ValueError, match="Повреждены"):

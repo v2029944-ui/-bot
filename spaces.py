@@ -154,8 +154,8 @@ def install():
     root().db.execute("""CREATE TABLE IF NOT EXISTS archived_workspaces (
         id INTEGER PRIMARY KEY, name TEXT, owner TEXT, max_channel TEXT, tg_channel TEXT)""")
     root().db.execute("CREATE TABLE IF NOT EXISTS workspace_routes(uid TEXT PRIMARY KEY, sid INTEGER)")
-    root().db.execute("CREATE UNIQUE INDEX IF NOT EXISTS workspace_max_group ON workspaces(max_channel)")
-    root().db.execute("CREATE UNIQUE INDEX IF NOT EXISTS workspace_tg_group ON workspaces(tg_channel)")
+    root().db.execute("DROP INDEX IF EXISTS workspace_max_group")
+    root().db.execute("DROP INDEX IF EXISTS workspace_tg_group")
     root().db.commit()
     saved = configured_root(root().db)
     root().name = saved["name"] if saved else core.env("COMPANY", "Основное")
@@ -670,12 +670,12 @@ FIELD_LABELS = {"name": "Название", "owner": "Владелец MAX",
 FIELD_PROMPTS = {
     "name": "Пришлите новое название одной строкой (до 80 знаков).",
     "owner": "Пришлите ID нового владельца в MAX.",
-    "max_channel": "Пришлите ID новой группы MAX.",
-    "tg_channel": "Пришлите ID или @username группы Telegram. Для отключения пришлите «-».",
+    "max_channel": "Пришлите полный список ID групп MAX через запятую (до 8). Например, -101, -102.",
+    "tg_channel": "Пришлите полный список ID или @username групп Telegram через запятую (до 8). Для отключения пришлите «-».",
 }
 INPUT_HELP = ("Отправьте строки:\nНазвание пространства\nID владельца в MAX\nID группы MAX\n"
               "ID или @username группы Telegram (или «-», если Telegram не нужен).\n"
-              "Четвёртую строку можно пропустить.")
+              "Четвёртую строку можно пропустить. До 8 групп на платформу через запятую.\nПосты отправляются во все указанные группы.")
 
 
 def configured_root(db):
@@ -689,8 +689,8 @@ def configured_root(db):
             or not 1 <= len(value["name"]) <= 80 or not isinstance(value.get("owner"), str)
             or not configuration.user_id(value["owner"])
             or not isinstance(value.get("max_channel"), str)
-            or not configuration.chat_id(value["max_channel"])
-            or value.get("tg_channel") is not None and (not isinstance(value["tg_channel"], str) or not configuration.telegram_channel(value["tg_channel"]))):
+            or not _valid_list(value["max_channel"], configuration.chat_id)
+            or value.get("tg_channel") is not None and (not isinstance(value["tg_channel"], str) or not _valid_list(value["tg_channel"], configuration.telegram_channel))):
         raise ValueError("Повреждены настройки основного пространства в базе; восстановите их из резервной копии.")
     return value
 
@@ -730,19 +730,26 @@ def settings_state():
     return dialog_state.PendingMap(root().db, "space_settings")
 
 
+def _valid_list(value, valid):
+    items = value.lower().split(",")
+    return 1 <= len(items) <= 8 and len(set(items)) == len(items) and all(map(valid, items))
+
+
 def normalize_field(field, value):
     value = value.strip()
     if field == "name" and 1 <= len(value) <= 80 and len(value.splitlines()) == 1:
         return value
     if field == "owner" and configuration.user_id(value):
         return str(int(value))
-    if field == "max_channel" and configuration.chat_id(value):
-        return str(int(value))
-    if field == "tg_channel":
-        if value in ("", "-"):
-            return None
-        if configuration.telegram_channel(value):
-            return value.lower() if value.startswith("@") else str(int(value))
+    if field == "tg_channel" and value in ("", "-"):
+        return None
+    if field in ("max_channel", "tg_channel"):
+        items = [item.strip().lower() for item in value.split(",")]
+        if len(items) != len(set(items)):
+            raise ValueError("Одна группа указана дважды. Оставьте её в списке один раз.")
+        valid = configuration.chat_id if field == "max_channel" else configuration.telegram_channel
+        if _valid_list(",".join(items), valid):
+            return ",".join(items)
     raise ValueError(FIELD_PROMPTS[field])
 
 
@@ -764,7 +771,7 @@ def validate_settings(values, sid, before):
     import os
 
     changed = {field for index, field in enumerate(FIELDS) if before is None or values[index] != before[index]}
-    _, owner, maximum, telegram = values
+    _, owner, _, telegram = values
     if "tg_channel" in changed and telegram and not os.getenv("TG_TOKEN", "").strip():
         raise ValueError("Для группы Telegram сначала подключите TG_TOKEN в .env. Без Telegram укажите «-».")
     db = root().db
@@ -774,64 +781,30 @@ def validate_settings(values, sid, before):
             raise ValueError("Этот владелец уже привязан к основному пространству. Укажите другого владельца.")
         if sid == 0 and db.execute("SELECT 1 FROM workspaces WHERE owner=? LIMIT 1", (owner,)).fetchone():
             raise ValueError("Этот владелец уже привязан к другому пространству.")
-    for field, value in (("max_channel", maximum), ("tg_channel", telegram)):
-        if field not in changed or value is None:
-            continue
-        if sid != 0 and not management_only():
-            primary_adapter = root().adapters.get("max" if field == "max_channel" else "tg")
-            if primary_adapter and value == str(primary_adapter.channel).strip().lower():
-                raise ValueError(f"{FIELD_LABELS[field]} уже используется в основном пространстве №0. "
-                                 "Выберите другую группу. Для переноса сначала измените группу в карточке №0.")
-        if sid is not None:
-            conflict = db.execute(f"SELECT id FROM workspaces WHERE LOWER({field})=? AND id!=? LIMIT 1",
-                                  (value, sid)).fetchone()
-            if conflict:
-                raise ValueError(f"{FIELD_LABELS[field]} уже используется в пространстве №{conflict['id']}. "
-                                 "Выберите другую группу или сначала измените группу в этом пространстве.")
 
 
-def _other_telegram_channels(sid):
-    channels = {row["id"]: row["tg_channel"] for row in root().db.execute(
-        "SELECT id,tg_channel FROM workspaces WHERE tg_channel IS NOT NULL") if row["id"] != sid}
-    primary = root().adapters.get("tg")
-    if sid != 0 and not management_only() and primary:
-        channels[0] = str(primary.channel)
-    return channels
-
-
-async def _unique_telegram_channel(channel, sid):
-    """Resolve a new alias and compare it with both numeric and legacy addresses."""
+async def _resolve_telegram_channels(channel):
+    """Pin Telegram aliases to IDs and reject duplicates only within this workspace."""
     import os
 
     from aiogram.utils.token import TokenValidationError
 
     from tg import Telegram
 
-    others = _other_telegram_channels(sid)
-    aliases = {address for address in (channel, *others.values()) if address.startswith("@")}
-    resolved: dict[str, str] = {}
-    if aliases:
-        try:
-            telegram = Telegram(os.getenv("TG_TOKEN", "").strip(), channel)
-        except TokenValidationError as exc:
-            raise ValueError("Для проверки адресов Telegram задайте корректный TG_TOKEN в .env.") from exc
-        try:
-            addresses = sorted(aliases)
-            ids = await asyncio.gather(*(telegram.resolve_channel_id(address) for address in addresses),
-                                       return_exceptions=True)
-            for address, chat_id in zip(addresses, ids):
-                if isinstance(chat_id, BaseException):
-                    raise chat_id
-                resolved[address] = chat_id
-        finally:
-            await telegram.bot.session.close()
-        if others != _other_telegram_channels(sid):
-            raise ValueError("Каналы пространств изменились во время проверки. Повторите действие.")
-    channel_id = resolved.get(channel, channel)
-    for other_sid, address in others.items():
-        if channel_id == resolved.get(address, address):
-            raise ValueError(f"Группа Telegram уже используется в пространстве №{other_sid}. Выберите другую группу.")
-    return channel_id
+    addresses = channel.split(",")
+    if not any(a.startswith("@") for a in addresses):
+        return channel
+    try:
+        telegram = Telegram(os.getenv("TG_TOKEN", "").strip(), addresses[0])
+    except TokenValidationError as exc:
+        raise ValueError("Для проверки адресов Telegram задайте корректный TG_TOKEN в .env.") from exc
+    try:
+        ids = [await telegram.resolve_channel_id(a) if a.startswith("@") else a for a in addresses]
+    finally:
+        await telegram.bot.session.close()
+    if len(ids) != len(set(ids)):
+        raise ValueError("В списке Telegram несколько адресов одной группы. Оставьте только один.")
+    return ",".join(ids)
 
 
 def settings_values(row):
@@ -849,7 +822,7 @@ def settings_card(sid):
         buttons.append([("🗃 Архивировать пространство", f"m:space_archive:{sid}")])
     buttons.append([("← Команды и люди", "m:spaces")])
     return (f"Пространство: {row['name']}\nВладелец MAX: {row['owner']}\n"
-            f"Группа MAX: {row['max_channel']}\nГруппа Telegram: {row['tg_channel'] or 'не подключена'}", buttons)
+            f"Группы MAX: {row['max_channel']}\nГруппы Telegram: {row['tg_channel'] or 'не подключена'}", buttons)
 
 
 async def check_telegram_channel(sid: int, channel: str | None) -> tuple[str, int | None]:
@@ -885,7 +858,10 @@ def _channel_workspaces():
     if not management_only():
         row = settings_record(0)
         rows.insert(0, (0, row["name"], row["max_channel"], row["tg_channel"]))
-    return rows
+    from itertools import zip_longest
+
+    return [(sid, name, m, t) for sid, name, maximum, telegram in rows
+            for m, t in zip_longest(maximum.split(","), telegram.split(",") if telegram else [])]
 
 
 async def channels_menu(adapter, uid, parts):
@@ -908,13 +884,15 @@ async def channels_menu(adapter, uid, parts):
                 state.pop(key, None)
                 return "Нет рабочих пространств с каналами для проверки.", controls
             limit = asyncio.Semaphore(4)
+            has_tg = {sid for sid, _, _, tg in workspaces if tg}
 
-            async def check(sid: int, name: str, maximum: str, telegram: str | None):
+            async def check(sid: int, name: str, maximum: str | None, telegram: str | None):
                 max_result: str | BaseException
                 tg_result: tuple[str, int | None] | BaseException
                 async with limit:
                     max_result, tg_result = await asyncio.gather(
-                        adapter.check_channel(maximum), check_telegram_channel(sid, telegram), return_exceptions=True)
+                        adapter.check_channel(maximum) if maximum else asyncio.sleep(0, result=""),
+                        check_telegram_channel(sid, telegram), return_exceptions=True)
                 for result in (max_result, tg_result):
                     if isinstance(result, BaseException) and not isinstance(result, Exception):
                         raise result
@@ -927,7 +905,9 @@ async def channels_menu(adapter, uid, parts):
                 tg_text, tg_id = tg_result
                 if tg_id is None and telegram and configuration.chat_id(telegram):
                     tg_id = int(telegram)
-                return f"№{sid} · {' '.join(name.split())[:80]}\n{max_result}\n{tg_text}", tg_id
+                if telegram is None and sid in has_tg:
+                    tg_text = ""
+                return "\n".join(filter(None, (f"№{sid} · {' '.join(name.split())[:80]}", max_result, tg_text))), tg_id
 
             checked = await asyncio.gather(*(check(*workspace) for workspace in workspaces))
             if workspaces != _channel_workspaces():
@@ -942,13 +922,13 @@ async def channels_menu(adapter, uid, parts):
                 teams = teams_by_chat[chat_id]
                 if len(teams) > 1:
                     others = ", ".join(f"№{other}" for other in teams if other != sid)
-                    report += f"\n⚠️ Группа Telegram уже используется в пространстве {others[:300]}."
+                    report += f"\nЭта группа Telegram также подключена в пространстве {others[:300]}."
                 joined = f"{pages[-1]}\n\n{report}" if pages else report
                 if pages and len(joined.encode("utf-16-le")) // 2 <= 3800:
                     pages[-1] = joined
                 else:
                     pages.append(report)
-            saved = {"token": secrets.token_urlsafe(8), "count": len(workspaces), "pages": pages}
+            saved = {"token": secrets.token_urlsafe(8), "count": len({w[0] for w in workspaces}), "pages": pages}
             state[key] = saved
         page = 0
     else:
@@ -1069,7 +1049,7 @@ async def settings_save(adapter, uid, payload):
         return conflict, None
     if values[3] and values[3] != (before[3] or "").lower():
         try:
-            values[3] = await _unique_telegram_channel(values[3], sid)
+            values[3] = await _resolve_telegram_channels(values[3])
         except ValueError as exc:
             return core.err(exc), None
         if conflict := _settings_conflict(sid, before):
@@ -1137,7 +1117,7 @@ async def _change_workspace_bindings(space, old_owner, values) -> str | None:
         if new_tg is not None and new_tg is not old_tg:
             await new_tg.bot.session.close()
         if isinstance(exc, sqlite3.IntegrityError):
-            return "Владелец или одна из групп уже привязаны к другому пространству."
+            return "Владелец уже привязан к другому пространству."
         raise
 
     _apply_workspace_bindings(space, old_owner, values, new_tg)
@@ -1293,7 +1273,7 @@ async def apply_lifecycle(saved):
         try:
             values = parse_settings("\n".join(value or "-" for value in settings_values(row)), sid)
             if values[3]:
-                values[3] = await _unique_telegram_channel(values[3], sid)
+                values[3] = await _resolve_telegram_channels(values[3])
                 current = archived_record(sid)
                 if not current or settings_values(current) != saved["before"]:
                     return "Пространство уже изменилось. Откройте его заново.", None
@@ -1309,7 +1289,7 @@ async def apply_lifecycle(saved):
             db.commit()
         except sqlite3.IntegrityError:
             db.rollback()
-            return "Владелец или одна из групп уже привязаны к рабочему пространству.", None
+            return "Владелец уже привязан к рабочему пространству.", None
         except BaseException:
             db.rollback()
             raise
@@ -1386,9 +1366,8 @@ async def create_input(adapter, uid, text):
         return True
     existing = root().db.execute("SELECT * FROM workspaces WHERE owner=?", (parts[1],)).fetchone()
     if parts[3]:
-        retry = existing and existing["state"] == "failed" and settings_values(existing)[:3] == parts[:3]
         try:
-            parts[3] = await _unique_telegram_channel(parts[3], existing["id"] if retry else None)
+            parts[3] = await _resolve_telegram_channels(parts[3])
             validate_settings(parts, None, None)
         except ValueError as exc:
             await adapter.notify(uid, core.err(exc))
@@ -1406,7 +1385,7 @@ async def create_input(adapter, uid, text):
             sid = cur.lastrowid
         except sqlite3.IntegrityError:
             root().db.rollback()
-            await adapter.notify(uid, "Владелец или одна из групп уже привязаны к пространству.")
+            await adapter.notify(uid, "Владелец уже привязан к пространству.")
             return True
     try:
         space = get(sid)

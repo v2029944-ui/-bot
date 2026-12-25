@@ -1,4 +1,5 @@
 """Подтверждение и отправка в каналы."""
+import copy
 import json
 import os
 import time
@@ -26,6 +27,23 @@ def publication_channels(targets):
 
 
 def publication_targets(d, adapter):
+    # Keep the original key for the first destination, including old drafts.
+    # The saved map of keys to addresses pins the order across retries.
+    result = []
+    for sender in _platforms(d, adapter):
+        channel = str(getattr(sender, "channel", ""))
+        if "," not in channel:
+            result.append(sender)
+            continue
+        for index, address in enumerate(dict.fromkeys(x.strip() for x in channel.split(",")), 1):
+            target = copy.copy(sender)
+            target.channel = address
+            target.name = sender.name if index == 1 else f"{sender.name}_{index}"
+            result.append(target)
+    return result
+
+
+def _platforms(d, adapter):
     if os.getenv("PUBLISH_TO_ALL") == "1":
         return list(core.ADAPTERS.values())
     source = core.ADAPTERS.get(d["platform"])
@@ -33,12 +51,23 @@ def publication_targets(d, adapter):
     return [t for t in targets if t] + [a for a in core.ADAPTERS.values() if a.publish_only and a not in targets]
 
 
+def _platform(key):
+    return key.partition("_")[0]
+
+
+def _label(key):
+    platform, _, number = key.partition("_")
+    return CHANNEL_NAMES.get(platform, platform) + (f" №{number}" if number else "")
+
+
 def _recover_telegram_mark(marks, progress):
-    telegram = progress.get("tg") or {}
-    if marks.get("tg") == "unknown" and telegram.get("media") and telegram.get("text"):
-        marks["tg"] = "done"
-        return True
-    return False
+    changed = False
+    for key, telegram in progress.items():
+        if (_platform(key) == "tg" and marks.get(key) == "unknown" and telegram
+                and telegram.get("media") and telegram.get("text")):
+            marks[key] = "done"
+            changed = True
+    return changed
 
 
 def text_pending(mark, progress):
@@ -67,7 +96,7 @@ def closure_snapshot(d):
 
 
 def _channel_summary(d, kind, mark, progress, destination_id, failed):
-    name = CHANNEL_NAMES.get(kind, kind)
+    name = _label(kind)
     pending = text_pending(mark, progress)
     uncertain = text_unknown(mark, progress)
     if mark == "done":
@@ -80,23 +109,23 @@ def _channel_summary(d, kind, mark, progress, destination_id, failed):
         status = "❓ результат неизвестен"
     else:
         status = "❌ ошибка" if failed else "⏳ не отправлено"
-    if kind == "tg" and progress.get("media"):
+    if _platform(kind) == "tg" and progress.get("media"):
         destination_id = progress.get("media_chat_id") or destination_id
     destination = f" (канал {destination_id})" if destination_id else ""
     line = f"{name} — {status}{destination}"
     if mark != "unknown" or pending:
         return line, None
     part = "текст" if uncertain else "пост"
-    action = "seen_tg_text" if kind == "tg" and uncertain else f"seen_{kind}"
+    action = f"seen_{kind}_text" if _platform(kind) == "tg" and uncertain else f"seen_{kind}"
     return line, [(f"Проверил: {part} есть в {name}", f"d:{action}:{d['id']}:{d['attempts']}")]
 
 
-def _telegram_resume_options(mark, progress, saved, configured, target):
+def _telegram_resume_options(mark, progress, saved, configured, target, key):
     if not progress.get("media"):
         return False, False
-    pinned_chat = media_chat_id(saved.get("tg", ""), progress)
+    pinned_chat = media_chat_id(saved.get(key, ""), progress)
     blocked = mark != "done" and pinned_chat is None
-    can_send = (text_pending(mark, progress) and pinned_chat is not None and saved.get("tg") == configured.get("tg")
+    can_send = (text_pending(mark, progress) and pinned_chat is not None and saved.get(key) == configured.get(key)
                 and getattr(target, "supports_publish_resume", False))
     return can_send, blocked
 
@@ -112,7 +141,7 @@ def publication_view(d, adapter, *, title=None):
     saved = _saved_channels(d)
     configured = core.publication_channels(targets.values())
     channels = saved or configured
-    can_send_text = False
+    resumable = []
     telegram_resume_blocked = False
     for kind in dict.fromkeys((*channels, *marks, *errors)):
         mark = marks.get(kind)
@@ -120,16 +149,19 @@ def publication_view(d, adapter, *, title=None):
         line, confirmation = _channel_summary(d, kind, mark, channel_progress, channels.get(kind), kind in errors)
         lines.append(line)
         if not title and mark != "done" and kind in errors:
-            lines.append(errors[kind][:180])
+            lines.append(errors[kind][:min(180, 1200 // max(1, len(channels)))])
         if confirmation:
             rows.append(confirmation)
-        if kind == "tg":
-            can_send_text, telegram_resume_blocked = _telegram_resume_options(
-                mark, channel_progress, saved, configured, targets.get(kind))
+        if _platform(kind) == "tg":
+            can_send, blocked = _telegram_resume_options(
+                mark, channel_progress, saved, configured, targets.get(kind), kind)
+            if can_send:
+                resumable.append(kind)
+            telegram_resume_blocked |= blocked
     if d["status"] != "pending" or title:
         return "\n".join(lines), []
     suffix = f"{d['id']}:{d['attempts']}"
-    if can_send_text:
+    if resumable:
         rows.append([("Дослать текст", f"d:sendtext:{suffix}")])
     remaining = _remaining_channels(channels, marks)
     if remaining and marks:
@@ -137,7 +169,7 @@ def publication_view(d, adapter, *, title=None):
     if telegram_resume_blocked:
         lines.append("Числовой ID прежнего канала Telegram не сохранился. Автоматическая досылка недоступна.")
     elif ((not saved or configured == saved) and set(remaining) <= configured.keys()
-          and not (can_send_text and remaining == ["tg"])):
+          and set(remaining) != set(resumable)):
         rows.append([("🔁 Отправить в оставшиеся каналы", f"d:ok:{suffix}")])
     return "\n".join(lines), rows
 
@@ -149,12 +181,13 @@ async def prompt_publication(d, adapter, user_id):
     channels = core.publication_channels(configured)
     if not marks:
         core._set(did, publication_channels=json.dumps(channels, ensure_ascii=False))
-    targets = [CHANNEL_NAMES.get(t.name, t.name) for t in configured if marks.get(t.name) != "done"]
+    targets = [_label(t.name) for t in configured if marks.get(t.name) != "done"]
     post = d["post"]
     if not marks and d.get("publish_progress") in (None, "", "{}"):
         post = comparison.strip_review_labels(post, d)
     preview = post[:200] + ("…" if len(post) > 200 else "")
-    destination = ", ".join(f"{name}: {channel}" for name, channel in channels.items())
+    destination = "\n".join(f"{_label(name)}: {channel}" for name, channel in channels.items()
+                            if marks.get(name) != "done")
     token = PROMPT_CHANNELS.set(channels)
     try:
         await adapter.send_menu(str(user_id),
@@ -168,15 +201,15 @@ async def prompt_publication(d, adapter, user_id):
 
 async def confirm_seen(d, adapter, user_id, action):
     did = d["id"]
-    confirm_text = action == "seen_tg_text"
-    target = "tg" if confirm_text else action.removeprefix("seen_")
+    confirm_text = action.endswith("_text")
+    target = action.removeprefix("seen_").removesuffix("_text")
     marks = core._parse_marks(d.get("published_to"))
     if marks.get(target) != "unknown":
         return False, "Для этого канала подтверждение не требуется."
     progress = json.loads(d.get("publish_progress") or "{}").get(target) or {}
     if text_pending(marks.get(target), progress):
         return False, "В этом канале опубликовано только медиа, а текст точно не отправлен. Завершите отправку текста."
-    if target == "tg" and confirm_text != bool(text_unknown(marks.get(target), progress)):
+    if _platform(target) == "tg" and confirm_text != bool(text_unknown(marks.get(target), progress)):
         return False, "Откройте свежий статус публикации и подтвердите именно текст, если он появился в Telegram."
     marks[target] = "done"
     core._set(did, published_to=core._dump_marks(marks))
@@ -265,11 +298,11 @@ async def _publish_safe(adapter: core.Adapter, user_id, did: int, attempt: int, 
                        "(пометки о публикации сохранены, дубль не выйдет без подтверждения).")
 
 
-def _channel_problem(channels, saved, marks, telegram_progress, telegram, *, text_only):
+def _channel_problem(channels, saved, marks, progress, telegrams, *, text_only):
     if text_only:
-        if not text_pending(marks.get("tg"), telegram_progress):
+        if not any(_platform(k) == "tg" and text_pending(marks.get(k), v) for k, v in progress.items()):
             return "Досылка текста недоступна. Проверьте текущий статус публикации."
-        if telegram is None or not saved.get("tg") or saved["tg"] != channels.get("tg"):
+        if not telegrams:
             return "Прежний канал Telegram недоступен в настройках. Верните его или закройте публикацию."
     expected = EXPECTED_CHANNELS.get()
     if expected is not None and channels != expected:
@@ -280,11 +313,15 @@ def _channel_problem(channels, saved, marks, telegram_progress, telegram, *, tex
                 "Автоматическая отправка в новые каналы заблокирована.")
     if not text_only and set(_remaining_channels(saved or channels, marks)) - channels.keys():
         return "Прежний канал недоступен в настройках. Верните его или закройте публикацию."
-    if telegram_progress.get("media") and marks.get("tg") != "done":
-        if media_chat_id(saved.get("tg", ""), telegram_progress) is None:
+    for key, stages in progress.items():
+        if _platform(key) != "tg" or not stages.get("media") or marks.get(key) == "done":
+            continue
+        if text_only and not text_pending(marks.get(key), stages):
+            continue
+        if media_chat_id(saved.get(key, ""), stages) is None:
             return ("Числовой ID прежнего канала Telegram не сохранился. "
                     "Проверьте результат вручную или закройте публикацию.")
-        if telegram is None:
+        if key not in telegrams or saved.get(key) != channels.get(key):
             return "Досылка текста в прежний канал Telegram недоступна."
     return None
 
@@ -300,13 +337,13 @@ def _prepare_posts(d, targets, marks, progress):
                 return None
             # Persist the text before the first send so both channels and retries use the same content.
             core._set(did, post=post)
-    posts = {t.name: post_footer.render(post, t.name, footer) for t in targets}
+    posts = {t.name: post_footer.render(post, _platform(t.name), footer) for t in targets}
     if d.get("footer") is None:
         core._set(did, footer=json.dumps(footer, ensure_ascii=False))
     return posts
 
 
-def _pending_targets(targets, marks, telegram_progress):
+def _pending_targets(targets, marks, progress):
     """Не повторяем успех. Дослать заведомо неотправленный текст можно без подтверждения дубля."""
     todo, risky = [], []
     for target in targets:
@@ -316,7 +353,8 @@ def _pending_targets(targets, marks, telegram_progress):
         todo.append(target)
         if mark != "unknown":
             continue
-        if target.name == "tg" and getattr(target, "supports_publish_resume", False) and text_pending(mark, telegram_progress):
+        if (_platform(target.name) == "tg" and getattr(target, "supports_publish_resume", False)
+                and text_pending(mark, progress.get(target.name) or {})):
             continue
         risky.append(target.name)
     return todo, risky
@@ -327,7 +365,7 @@ async def _confirm_retry(adapter, user_id, did, attempt, risky):
     summary, rows = core.publication_view(core.get(did), adapter)
     await adapter.send_menu(
         str(user_id),
-        summary + f"\n\n⚠️ Прошлая публикация в {', '.join(risky)} оборвалась: пост мог выйти.\n"
+        summary + f"\n\n⚠️ Прошлая публикация в {', '.join(map(_label, risky))} оборвалась: пост мог выйти.\n"
         "Проверьте канал. Если пост или недостающий текст уже там — подтвердите это кнопкой. "
         "Если его нет — разрешите повторную отправку.",
         [[("✅ Опубликовать ещё раз", f"d:okforce:{did}:{attempt}")],
@@ -367,18 +405,18 @@ def _publication_error(did, target, marks, previous, exc):
             marks[name] = previous
         core._set(did, published_to=core._dump_marks(marks))
     core._set(did, status="pending")
-    done = [k for k, v in marks.items() if v == "done"]
+    done = [_label(k) for k, v in marks.items() if v == "done"]
     part = f"\nУже опубликовано: {', '.join(done)}." if done else ""
-    tg_progress = json.loads(core.get(did).get("publish_progress") or "{}").get("tg") or {}
-    if name == "tg" and text_pending(marks.get("tg"), tg_progress):
+    tg_progress = json.loads(core.get(did).get("publish_progress") or "{}").get(name) or {}
+    if _platform(name) == "tg" and text_pending(marks.get(name), tg_progress):
         tail = "Медиа опубликовано. После устранения ошибки нажмите «Дослать текст»."
-    elif name == "tg" and tg_progress.get("media"):
+    elif _platform(name) == "tg" and tg_progress.get("media"):
         tail = "Медиа опубликовано. Проверьте, появился ли текст, прежде чем подтверждать повтор."
     elif sure:
         tail = "Пост не вышел: исправьте причину и нажмите ✅ ещё раз."
     else:
         tail = "Пост мог всё же выйти — проверьте канал, прежде чем нажимать ✅ снова."
-    return f"⚠️ Не удалось опубликовать в {name}: {core.err(exc)}{part}\n{tail}"
+    return f"⚠️ Не удалось опубликовать в {_label(name)}: {core.err(exc)}{part}\n{tail}"
 
 
 async def _send_channel(d, target, post, marks):
@@ -425,19 +463,18 @@ async def _publish_inner(adapter: core.Adapter, user_id, did: int, attempt: int,
     saved = _saved_channels(d)
     marks = core._parse_marks(d.get("published_to"))
     progress = json.loads(d.get("publish_progress") or "{}")
-    telegram_progress = progress.get("tg") or {}
     if _recover_telegram_mark(marks, progress):
         core._set(did, published_to=core._dump_marks(marks))
     if not text_only and publication_complete(d, adapter, marks):
         await core.finish_publication(d, adapter, user_id)
         return True, "✅ Опубликовано."
-    telegram = next((t for t in targets if t.name == "tg" and getattr(t, "supports_publish_resume", False)), None)
-    problem = _channel_problem(channels, saved, marks, telegram_progress, telegram, text_only=text_only)
+    telegrams = {t.name: t for t in targets if _platform(t.name) == "tg" and getattr(t, "supports_publish_resume", False)}
+    problem = _channel_problem(channels, saved, marks, progress, telegrams, text_only=text_only)
     if problem:
         core._set(did, status="pending")
         return False, problem
     if text_only:
-        targets = [telegram]
+        targets = [t for k, t in telegrams.items() if text_pending(marks.get(k), progress.get(k) or {})]
     if not saved:
         core._set(did, publication_channels=json.dumps(channels, ensure_ascii=False))
     posts = _prepare_posts(d, targets, marks, progress)
@@ -445,7 +482,7 @@ async def _publish_inner(adapter: core.Adapter, user_id, did: int, attempt: int,
         core._set(did, status="pending")
         return False, "В черновике остались только служебные подписи. Добавьте текст поста и подтвердите публикацию."
 
-    todo, risky = _pending_targets(targets, marks, telegram_progress)
+    todo, risky = _pending_targets(targets, marks, progress)
     if risky and not force:
         return await _confirm_retry(adapter, user_id, did, attempt, risky)
 
