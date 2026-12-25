@@ -14,6 +14,73 @@ import spaces
 import tg
 
 
+@pytest.mark.parametrize("mode", ["success", "uncertain", "changed"])
+def test_multiple_groups_are_pinned_and_isolated(runtime, monkeypatch, png, llm, mode):
+    ad, messages = runtime
+    seed_service_only()
+    monkeypatch.setenv("TG_TOKEN", "123456:ABCDEF")
+    first = create(ad, 11, "-101, -102", "-201, -202")
+    second = create(ad, 22, "-101", "-201")
+    assert first["id"] != second["id"]
+    calls = []
+
+    async def publish(sender, *args, **kwargs):
+        calls.append((spaces.active_id(), sender.channel))
+        if len(calls) == 2 and mode == "uncertain":
+            raise TimeoutError()
+
+    monkeypatch.setattr(max_.Max, "send_for_approval", AsyncMock())
+    monkeypatch.setattr(max_.Max, "publish", publish)
+    monkeypatch.setattr(tg.Telegram, "publish", publish)
+    with spaces.enter(spaces.get(first["id"])):
+        mx = core.ADAPTERS["max"]
+        did = run(core.submit(mx, "11", "Автор", "Описание", png))
+        run(core.on_action(mx, "1", "ok", did, 1))
+        assert all(ch in messages[-1][1] for ch in ("-101", "-102", "-201", "-202"))
+        if mode == "changed":
+            mx.channel = "-101,-103"
+            assert not run(core.on_action(mx, "1", "okyes", did, 1))[0]
+            assert not calls
+            return
+        done = run(core.on_action(mx, "1", "okyes", did, 1))[0]
+        if mode == "uncertain":
+            assert not done
+            assert core._parse_marks(core.get(did)["published_to"]) == {"max": "done", "max_2": "unknown"}
+            run(core.on_action(mx, "1", "okyes", did, 1))
+            assert len(calls) == 2
+            assert "seen_max_2" in str(messages[-1])
+            run(core.on_action(mx, "1", "seen_max_2", did, 1))
+            done = run(core.on_action(mx, "1", "okyes", did, 1))[0]
+        assert done
+        assert mx.channel == "-101,-102"
+        assert core.ADAPTERS["tg"].channel == "-201,-202"
+    assert calls == [(first["id"], c) for c in ("-101", "-102", "-201", "-202")]
+    with spaces.enter(spaces.get(second["id"])):
+        assert not core.get(did)
+        assert core.ADAPTERS["max"].channel == "-101"
+
+
+def test_lists_normalize_aliases_and_check_every_destination(runtime, monkeypatch):
+    ad, messages = runtime
+    seed_service_only()
+    monkeypatch.setenv("TG_TOKEN", "123456:ABCDEF")
+    monkeypatch.setattr(tg.Telegram, "resolve_channel_id", AsyncMock(return_value="-201"))
+    assert create(ad, 11, "-101", "@group_name,-201") is None
+    assert "одной группы" in messages[-1][1]
+    first = create(ad, 11, "-101", "@group_name, -202")
+    assert first["tg_channel"] == "-201,-202"
+    second = create(ad, 22, "-101,-102", "-203")
+    assert second["state"] == "ready"
+    maximum = AsyncMock(return_value="MAX")
+    telegram = AsyncMock(return_value=("TG", None))
+    monkeypatch.setattr(max_.Max, "check_channel", maximum)
+    monkeypatch.setattr(tg.Telegram, "check_channel", telegram)
+    text, _ = run(core.on_menu(ad, "1", "m:channels"))
+    assert "пространств: 2" in text
+    assert sorted(c.args[0] for c in maximum.await_args_list) == ["-101", "-101", "-102"]
+    assert sorted(c.args[0] for c in telegram.await_args_list) == ["-201", "-202", "-203"]
+
+
 def test_service_checks_all_workspaces_except_archived_and_management_only(runtime, monkeypatch):
     adapter, messages = runtime
     seed_service_only()
@@ -74,8 +141,8 @@ def test_service_checks_all_workspaces_except_archived_and_management_only(runti
 
 
 @pytest.mark.parametrize(("existing", "incoming"), [("-100123", "@channel_news"), ("@channel_news", "-100123")])
-def test_telegram_creation_rejects_same_chat_with_different_address(runtime, monkeypatch, existing, incoming):
-    adapter, messages = runtime
+def test_telegram_creation_allows_same_chat_with_different_address(runtime, monkeypatch, existing, incoming):
+    adapter, _ = runtime
     monkeypatch.setenv("TG_TOKEN", "123456:ABCDEF")
     get_chat = AsyncMock(return_value=ChatFullInfo.model_construct(id=-100123))
     monkeypatch.setattr(Bot, "get_chat", get_chat)
@@ -83,12 +150,11 @@ def test_telegram_creation_rejects_same_chat_with_different_address(runtime, mon
     if existing.startswith("@"):
         spaces.root().db.execute("UPDATE workspaces SET tg_channel=? WHERE id=?", (existing, first))
         spaces.root().db.commit()
-    assert create(adapter, 22, -102, incoming) is None
-    assert f"уже используется в пространстве №{first}" in messages[-1][1]
-    get_chat.assert_awaited_once_with("@channel_news")
+    assert create(adapter, 22, -102, incoming)["tg_channel"] == "-100123"
+    assert get_chat.await_count == int(incoming.startswith("@"))
 
 
-def test_telegram_edits_save_id_and_reject_another_spaces_alias(runtime, monkeypatch):
+def test_telegram_edits_save_id_and_allow_another_spaces_alias(runtime, monkeypatch):
     adapter, _ = runtime
     monkeypatch.setenv("TG_TOKEN", "123456:ABCDEF")
     monkeypatch.setattr(Bot, "get_chat", AsyncMock(return_value=ChatFullInfo.model_construct(id=-100123)))
@@ -97,8 +163,8 @@ def test_telegram_edits_save_id_and_reject_another_spaces_alias(runtime, monkeyp
     assert spaces.settings_record(first)["tg_channel"] == "-100123"
     confirm = preview(adapter, second, "Компания 22\n22\n-102\n@alias_news")
     text, _ = run(core.on_menu(adapter, "1", confirm))
-    assert f"уже используется в пространстве №{first}" in text
-    assert spaces.settings_record(second)["tg_channel"] is None
+    assert "сохранены" in text
+    assert spaces.settings_record(second)["tg_channel"] == "-100123"
 
     run(core.on_menu(adapter, "1", preview(adapter, first, "Компания 11\n11\n-101\n-")))
     confirm = preview(adapter, second, "Компания 22\n22\n-102\n@alias_news")
@@ -120,14 +186,15 @@ def test_restore_and_channel_diagnostics_detect_existing_telegram_alias(runtime,
     db.execute("UPDATE workspaces SET tg_channel='@channel_news' WHERE id=?", (second,))
     db.commit()
     text, _ = run(core.on_menu(adapter, "1", "m:channels"))
-    assert f"уже используется в пространстве №{second}" in text
+    assert f"также подключена в пространстве №{second}" in text
     assert get_chat.await_count == 2  # the checks reuse the resolved IDs to report duplicates
 
     _, rows = run(core.on_menu(adapter, "1", f"m:space_archive:{second}"))
     assert "перемещено в архив" in run(core.on_menu(adapter, "1", rows[0][0][1]))[0]
     _, rows = run(core.on_menu(adapter, "1", f"m:space_restore:{second}"))
-    assert f"уже используется в пространстве №{first}" in run(core.on_menu(adapter, "1", rows[0][0][1]))[0]
-    assert spaces.archived_record(second)
+    run(core.on_menu(adapter, "1", rows[0][0][1]))
+    assert not spaces.archived_record(second)
+    assert spaces.settings_record(second)["tg_channel"] == spaces.settings_record(first)["tg_channel"]
 
 
 @pytest.mark.parametrize("case", ["owner", "wrong_context", "empty", "legacy", "stale"])

@@ -450,7 +450,8 @@ def test_two_spaces_isolate_data_callbacks_settings_and_both_destinations(monkey
             assert root.db.execute("SELECT COUNT(*) FROM workspaces").fetchone()[0] == 3
             await core.on_menu(root_max, "1", "m:space_add")
             await core.on_text(root_max, "1", "Дубль\n55\n-103\n-204")
-            assert root.db.execute("SELECT COUNT(*) FROM workspaces").fetchone()[0] == 3
+            assert root.db.execute("SELECT COUNT(*) FROM workspaces").fetchone()[0] == 4
+            assert root.db.execute("SELECT COUNT(*) FROM workspaces WHERE max_channel='-103'").fetchone()[0] == 2
             spaces.WAITING_CREATE.clear()
             spaces.WAITING_MEMBER.clear()
 

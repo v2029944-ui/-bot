@@ -55,6 +55,36 @@ def partial(mx, llm, png, *errors, telegram_first=False):
     return did, sender
 
 
+def test_resume_second_telegram_destination_only(mx, llm, png, monkeypatch):
+    sender = telegram()
+    sender.channel = "-200,-201"
+    sent_text = []
+
+    async def photo(chat, *args, **kwargs):
+        sender.bot.media.append(chat)
+        return SimpleNamespace(chat=SimpleNamespace(id=chat))
+
+    async def text(chat, post, **kwargs):
+        sent_text.append(chat)
+        if len(sent_text) == 2:
+            raise refused()
+
+    monkeypatch.setattr(sender.bot, "send_photo", photo)
+    monkeypatch.setattr(sender.bot, "send_message", text)
+    llm.reply = "Длинный текст. " * 90
+    did = run(core.submit(mx, "9", "Автор", "Описание", png))
+    assert not run(core.on_action(mx, "5", "okyes", did, 1))[0]
+    progress = json.loads(core.get(did)["publish_progress"])
+    assert progress["tg"]["media"] and progress["tg"]["text"]
+    assert progress["tg_2"]["media"] and not progress["tg_2"].get("text_started")
+    channels = json.loads(core.get(did)["publication_channels"])
+    assert (channels["tg"], channels["tg_2"]) == ("-200", "-201")
+    assert run(core.on_action(mx, "5", "sendtext", did, 1))[0]
+    assert sent_text == [-200, -201, -201]
+    assert sender.bot.media == [-200, -201]
+    assert len(mx.sent("publish")) == 1
+
+
 def test_send_text_in_telegram_without_generic_retry(mx, llm, png):
     did, sender = partial(mx, llm, png, refused())
     rows = mx.sent("menu")[-1][3]
