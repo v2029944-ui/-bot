@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -184,7 +185,7 @@ def test_updater_applies_new_version_when_tests_pass(repos, tmp_path):
     data.mkdir()
     (data / "update_request.json").write_text(json.dumps({"platform": "tg", "uid": "1"}))
     push_version(origin, "print('v2')\n", "вторая версия")
-    r = run_updater(code, data, f"{sys.executable} -c pass")
+    r = run_updater(code, data, shlex.join([sys.executable, "-c", "pass"]))
     assert r["status"] == "ok" and "вторая версия" in r["commit"] and (r["platform"], r["uid"]) == ("tg", "1")
     assert (code / "main.py").read_text() == "print('v2')\n"
     state = json.loads((data / "update_state.json").read_text())
@@ -197,7 +198,7 @@ def test_updater_keeps_old_version_when_tests_fail(repos, tmp_path):
     data = tmp_path / "data"
     data.mkdir()
     push_version(origin, "сломано(\n", "плохая версия")
-    r = run_updater(code, data, f"{sys.executable} -c \"import sys; print('FAILED test_x'); sys.exit(1)\"")
+    r = run_updater(code, data, shlex.join([sys.executable, "-c", "import sys; print('FAILED test_x'); sys.exit(1)"]))
     assert r["status"] == "tests_failed" and "FAILED test_x" in r["detail"]
     assert (code / "main.py").read_text() == "print('v1')\n"  # осталась прежняя версия
     assert not (data / "update_state.json").exists()
@@ -475,7 +476,7 @@ def test_failed_update_names_the_failing_test_and_reason(repos, tmp_path):
         "def test_ok():\n    assert True\n\n\ndef test_settings_are_listed():\n"
         "    missing = ['HOUSEKEEPING_SEC']\n    assert not missing, f'нет настроек: {missing}'\n")
     git(origin, "add", "."), git(origin, "commit", "-qm", "добавили тесты")
-    r = run_updater(code, data, f"{sys.executable} -m pytest -q -x -p no:cacheprovider")
+    r = run_updater(code, data, shlex.join([sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider"]))
     assert r["status"] == "tests_failed"
     assert "FAILED tests/test_demo.py::test_settings_are_listed" in r["detail"]
     assert "HOUSEKEEPING_SEC" in r["detail"] and "PASSED" not in r["detail"]
@@ -484,7 +485,6 @@ def test_failed_update_names_the_failing_test_and_reason(repos, tmp_path):
 
 def test_failed_dependency_install_preserves_original_environment_for_rollback(sandbox):
     import hashlib
-    import shlex
     code = sandbox.app / 'code'
     code.mkdir()
     (code / 'main.py').write_text('')
