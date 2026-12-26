@@ -470,7 +470,7 @@ def test_max_uploads_video_and_waits_until_it_is_processed(mx, monkeypatch, tmp_
             errors[0] += 1
             req = max_.httpx.Request("POST", "http://x")
             raise max_.httpx.HTTPStatusError("x", request=req, response=max_.httpx.Response(400, text="attachment.not.ready", request=req))
-        return {}
+        return {"message": {"body": {"mid": "m1"}}}
     monkeypatch.setattr(mx, "call", call)
     monkeypatch.setattr(max_.httpx, "AsyncClient", FakeHttp)
     video = tmp_path / "v.mp4"
@@ -500,7 +500,7 @@ def test_max_uploads_photo_through_real_file_handling(mx, monkeypatch, tmp_path)
 
     async def call(method, path, **kw):
         calls.append((path, kw.get("params"), kw.get("json")))
-        return {"url": "http://upload/p"} if path == "/uploads" else {}
+        return {"url": "http://upload/p"} if path == "/uploads" else {"message": {"body": {"mid": "m1"}}}
 
     class Http(FakeHttp):
         async def post(self, url, files=None):

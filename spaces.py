@@ -218,7 +218,7 @@ def in_management_only():
     return not active_id() and management_only()
 
 
-def _get(sid):
+def _get(sid, *, without_telegram=False):
     if not sid:
         return None
     if sid in OPEN:
@@ -272,10 +272,10 @@ def _get(sid):
             ad.workspace_id = sid
             memory["ADAPTERS"]["max"] = ad
             import os
-            if row["tg_channel"]:
+            if row["tg_channel"] and not without_telegram:
                 if not os.getenv("TG_TOKEN", "").strip():
                     raise ValueError("Для группы Telegram пространства нужен TG_TOKEN в .env.")
-                memory["ADAPTERS"]["tg"] = Telegram(os.environ["TG_TOKEN"], row["tg_channel"])
+                memory["ADAPTERS"]["tg"] = Telegram(os.environ["TG_TOKEN"].strip(), row["tg_channel"])
             core.startup()
     except BaseException:
         db.close()
@@ -289,7 +289,6 @@ def _get(sid):
                 task = loop.create_task(close())
                 task.add_done_callback(lambda t: t.cancelled() or t.exception())
         raise
-    OPEN[sid] = space
     return space
 
 
@@ -307,6 +306,7 @@ def get(sid):
         raise
     root().db.execute("UPDATE workspaces SET state='ready',error='' WHERE id=? AND state!='ready'", (sid,))
     root().db.commit()
+    OPEN[sid] = space
     return space
 
 
@@ -678,6 +678,22 @@ INPUT_HELP = ("Отправьте строки:\nНазвание простра
               "Четвёртую строку можно пропустить. До 8 групп на платформу через запятую.\nПосты отправляются во все указанные группы.")
 
 
+def _valid_root_channel(value, valid):
+    if not isinstance(value, str):
+        return False
+    if value.startswith("user:"):
+        return configuration.user_id(value.removeprefix("user:"))
+    return _valid_list(value, valid)
+
+
+def _valid_root(value):
+    return (isinstance(value, dict) and all(field in value for field in FIELDS)
+            and isinstance(value["name"], str) and 1 <= len(value["name"]) <= 80
+            and isinstance(value["owner"], str) and configuration.user_id(value["owner"])
+            and _valid_root_channel(value["max_channel"], configuration.chat_id)
+            and (value["tg_channel"] is None or _valid_root_channel(value["tg_channel"], configuration.telegram_channel)))
+
+
 def configured_root(db):
     """An explicit DB override wins over bootstrap .env values, including empty Telegram."""
     row = db.execute("SELECT value FROM settings WHERE key='root_workspace'").fetchone()
@@ -685,12 +701,14 @@ def configured_root(db):
         return None
     value = json.loads(row[0])
 
-    if (not isinstance(value, dict) or any(field not in value for field in FIELDS) or not isinstance(value.get("name"), str)
-            or not 1 <= len(value["name"]) <= 80 or not isinstance(value.get("owner"), str)
-            or not configuration.user_id(value["owner"])
-            or not isinstance(value.get("max_channel"), str)
-            or not _valid_list(value["max_channel"], configuration.chat_id)
-            or value.get("tg_channel") is not None and (not isinstance(value["tg_channel"], str) or not _valid_list(value["tg_channel"], configuration.telegram_channel))):
+    # Earlier versions could copy the original comma-separated .env string
+    # verbatim on the first rename, including spaces around each address.
+    if isinstance(value, dict):
+        for field in ("max_channel", "tg_channel"):
+            raw = value.get(field)
+            if isinstance(raw, str) and "," in raw:
+                value[field] = ",".join(item.strip() for item in raw.split(","))
+    if not _valid_root(value):
         raise ValueError("Повреждены настройки основного пространства в базе; восстановите их из резервной копии.")
     return value
 
@@ -700,6 +718,10 @@ def settings_record(sid):
         return root().db.execute("SELECT * FROM workspaces WHERE id=?", (sid,)).fetchone()
     saved = configured_root(root().db)
     if saved:
+        # Keep IDs resolved at startup when editing an unrelated setting.
+        telegram = saved["tg_channel"] or ""
+        if "," in telegram and "@" in telegram and "tg" in root().adapters:
+            saved["tg_channel"] = root().adapters["tg"].channel
         return {"id": 0, **saved}
     ad = root().adapters["max"]
     admins = getattr(ad, "global_admins", ad.base_admins)
@@ -770,10 +792,20 @@ def parse_settings(text, sid=None, before=None):
 def validate_settings(values, sid, before):
     import os
 
+    from aiogram.utils.token import TokenValidationError, validate_token
+
     changed = {field for index, field in enumerate(FIELDS) if before is None or values[index] != before[index]}
     _, owner, _, telegram = values
-    if "tg_channel" in changed and telegram and not os.getenv("TG_TOKEN", "").strip():
-        raise ValueError("Для группы Telegram сначала подключите TG_TOKEN в .env. Без Telegram укажите «-».")
+    if sid == 0 and not _valid_root(dict(zip(FIELDS, values))):
+        raise ValueError("Проверьте название, владельца и адреса групп основного пространства перед сохранением.")
+    if telegram and ("tg_channel" in changed or sid and sid not in OPEN):
+        token = os.getenv("TG_TOKEN", "").strip()
+        if not token:
+            raise ValueError("Для группы Telegram сначала подключите TG_TOKEN в .env. Без Telegram укажите «-».")
+        try:
+            validate_token(token)
+        except TokenValidationError as exc:
+            raise ValueError("TG_TOKEN задан в неверном формате. Проверьте .env или отключите Telegram.") from exc
     db = root().db
     primary = configured_root(db)
     if "owner" in changed or sid == 0 and primary is None:
@@ -1047,29 +1079,41 @@ async def settings_save(adapter, uid, payload):
     before = saved["before"]
     if conflict := _settings_conflict(sid, before):
         return conflict, None
-    if values[3] and values[3] != (before[3] or "").lower():
+    if values[3] and values[3].lower() != (before[3] or "").lower():
         try:
             values[3] = await _resolve_telegram_channels(values[3])
         except ValueError as exc:
             return core.err(exc), None
         if conflict := _settings_conflict(sid, before):
             return conflict, None
-    space = get(sid) if sid else root_context()
     # Validate again: another workspace or the root settings may have changed since the prompt.
     try:
         validate_settings(values, sid, before)
     except ValueError as exc:
         return core.err(exc), None
-    name_only = values[0] != before[0] and values[1:] == before[1:]
-    if name_only and (sid or configured_root(root().db)):
-        _rename_workspace(space, values)
-    elif (not sid or values != before) and settings_busy(space):
-        return ("Есть обработка или незавершённая публикация. Дождитесь обработки, проверьте частичные "
-                "и неизвестные результаты в каналах и повторите изменение.", None)
+    # A broken or missing token prevents loading the old adapter. Stage a MAX-only
+    # context for the usual busy checks and expose it only after the change commits.
+    recovering = sid and sid not in OPEN and before[3] and not values[3]
+    if recovering:
+        space = _get(sid, without_telegram=True)
     else:
-        conflict = await _change_workspace_bindings(space, before[1], values)
-        if conflict:
-            return conflict, None
+        space = get(sid) if sid else root_context()
+    try:
+        name_only = values[0] != before[0] and values[1:] == before[1:]
+        if name_only and (sid or configured_root(root().db)):
+            _rename_workspace(space, values)
+        elif (not sid or values != before) and settings_busy(space):
+            return ("Есть обработка или незавершённая публикация. Дождитесь обработки, проверьте частичные "
+                    "и неизвестные результаты в каналах и повторите изменение.", None)
+        else:
+            conflict = await _change_workspace_bindings(space, before[1], values)
+            if conflict:
+                return conflict, None
+        if recovering:
+            OPEN[sid] = space
+    finally:
+        if recovering and sid not in OPEN:
+            await close_space(space)
     text, rows = settings_card(sid)
     return "Настройки сохранены.\n\n" + text, rows
 
@@ -1098,10 +1142,11 @@ async def _change_workspace_bindings(space, old_owner, values) -> str | None:
     old_tg = space.memory["ADAPTERS"].get("tg")
     new_tg = old_tg
     if values[3] and old_tg is None:
-        new_tg = Telegram(os.environ["TG_TOKEN"], values[3])
+        new_tg = Telegram(os.environ["TG_TOKEN"].strip(), values[3])
     try:
         if space.id:
-            root().db.execute("UPDATE workspaces SET name=?,owner=?,max_channel=?,tg_channel=? WHERE id=?", (*values, space.id))
+            root().db.execute("UPDATE workspaces SET name=?,owner=?,max_channel=?,tg_channel=?,state='ready',error='' WHERE id=?",
+                              (*values, space.id))
         else:
             persist_root(values)
         if old_owner != values[1]:

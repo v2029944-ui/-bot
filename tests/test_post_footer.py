@@ -59,7 +59,7 @@ def test_real_adapters_enable_html_for_linked_posts(monkeypatch, tmp_path):
 
         async def call(method, path, **kwargs):
             messages.append(kwargs["json"])
-            return {}
+            return {"message": {"body": {"mid": "m1"}}}
 
         async def upload(path):
             return "token"

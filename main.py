@@ -3,6 +3,7 @@ import logging
 import os
 import signal
 
+from aiogram.utils.token import TokenValidationError
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -34,6 +35,29 @@ def need(name):
     if not v:
         raise SystemExit(f"Не задано {name} в настройках")
     return v
+
+
+async def _startup_channels(primary, management):
+    if management:
+        # The control workspace never publishes. Its old .env addresses may be stale.
+        return "", None
+    if primary:
+        maximum, telegram = primary["max_channel"], primary["tg_channel"]
+    else:
+        maximum = need("MAX_CHANNEL")
+        telegram = need("TG_CHANNEL") if core.env("TG_TOKEN") else None
+    # Single addresses include legacy user: targets and Telegram usernames.
+    if "," in maximum:
+        try:
+            maximum = spaces.normalize_field("max_channel", maximum)
+        except ValueError as exc:
+            raise SystemExit(f"MAX_CHANNEL: {core.err(exc)}") from None
+    if telegram and "," in telegram:
+        try:
+            telegram = await spaces._resolve_telegram_channels(spaces.normalize_field("tg_channel", telegram))
+        except ValueError as exc:
+            raise SystemExit(f"TG_CHANNEL: {core.err(exc)}") from None
+    return maximum, telegram
 
 
 async def serve(workers):
@@ -116,15 +140,12 @@ async def main():
     if not os.getenv("MAX_TOKEN"):
         raise SystemExit("Для приёма и согласования нужен MAX_TOKEN")
     primary = spaces.configured_root(core.db)
-    management = spaces.management_only(core.db)
-    if primary:
-        telegram = primary["tg_channel"] if not management or core.env("TG_TOKEN") else None
-        max_channel = primary["max_channel"]
-    else:
-        telegram = (core.env("TG_CHANNEL") if management else need("TG_CHANNEL")) if core.env("TG_TOKEN") else None
-        max_channel = core.env("MAX_CHANNEL") if management else need("MAX_CHANNEL")
+    max_channel, telegram = await _startup_channels(primary, spaces.management_only(core.db))
     if telegram:
-        core.ADAPTERS["tg"] = Telegram(need("TG_TOKEN"), telegram)
+        try:
+            core.ADAPTERS["tg"] = Telegram(need("TG_TOKEN"), telegram)
+        except TokenValidationError:
+            raise SystemExit("TG_TOKEN задан в неверном формате.") from None
     admins = ids("MAX_ADMINS")
     maximum = Max(need("MAX_TOKEN"), max_channel,
                   [] if primary else ids("MAX_APPROVERS"), [] if primary else ids("MAX_EMPLOYEES"),

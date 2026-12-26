@@ -13,7 +13,7 @@ from tg import media_chat_id
 
 EXPECTED_CHANNELS: ContextVar[dict | None] = ContextVar("confirmed_channels", default=None)
 PROMPT_CHANNELS: ContextVar[dict | None] = ContextVar("prompt_channels", default=None)
-CLOSURE_SNAPSHOT: ContextVar[dict | None] = ContextVar("closure_snapshot", default=None)
+CONFIRM_SNAPSHOT: ContextVar[dict | None] = ContextVar("publication_snapshot", default=None)
 CHANNEL_NAMES = {"max": "MAX", "tg": "Telegram"}
 
 
@@ -91,8 +91,9 @@ def publication_complete(d, adapter, marks):
     return bool(channels or marks) and not _remaining_channels(channels, marks)
 
 
-def closure_snapshot(d):
-    return {key: d.get(key) for key in ("published_to", "publication_channels", "publish_progress")}
+def publication_snapshot(d):
+    # Two consecutive timeouts can leave identical marks on the same channel.
+    return {key: d.get(key) for key in ("published_to", "publication_channels", "publish_progress", "publish_seq")}
 
 
 def _channel_summary(d, kind, mark, progress, destination_id, failed):
@@ -164,6 +165,8 @@ def publication_view(d, adapter, *, title=None):
     if resumable:
         rows.append([("Дослать текст", f"d:sendtext:{suffix}")])
     remaining = _remaining_channels(channels, marks)
+    if not remaining and marks:
+        rows.append([("Завершить без повторной отправки", f"d:pubfinish:{suffix}")])
     if remaining and marks:
         rows.append([("Закрыть незавершённую публикацию", f"d:pubclose:{suffix}")])
     if telegram_resume_blocked:
@@ -221,6 +224,19 @@ async def confirm_seen(d, adapter, user_id, action):
     return False, ""
 
 
+async def finish_completed(d, adapter, user_id):
+    marks = core._parse_marks(d.get("published_to"))
+    recovered = _recover_telegram_mark(marks, json.loads(d.get("publish_progress") or "{}"))
+    if not marks or not publication_complete(d, adapter, marks):
+        return False, "Отправка ещё не завершена. Проверьте статус публикации."
+    if not core._claim(d["id"], "pending", "publishing"):
+        return False, core.BUSY
+    if recovered:
+        core._set(d["id"], published_to=core._dump_marks(marks))
+    await core.finish_publication(d, adapter, user_id)
+    return True, ""
+
+
 async def finish_publication(d, adapter=None, user_id=None):
     snapshot = core.get(d["id"])
     core._set(d["id"], status="published")
@@ -251,19 +267,19 @@ async def close_publication(d, adapter, user_id, *, confirm):
     if not marks or publication_complete(d, adapter, marks):
         return False, "Закрыть можно только начатую и незавершённую публикацию."
     did, attempt = d["id"], d["attempts"]
-    snapshot = closure_snapshot(d)
+    snapshot = publication_snapshot(d)
     if not confirm:
         text, _ = core.publication_view(d, adapter)
-        token = CLOSURE_SNAPSHOT.set(snapshot)
+        token = CONFIRM_SNAPSHOT.set(snapshot)
         try:
             await adapter.send_menu(str(user_id), text + "\n\nЕсли прежний канал больше недоступен, можно закрыть публикацию. "
                                     "Бот прекратит отправку и удалит черновик. Уже отправленные сообщения останутся в каналах.",
                                     [[("Подтверждаю закрытие", f"d:pubcloseyes:{did}:{attempt}")],
                                      [("Отмена", f"d:pubstatus:{did}:{attempt}")]])
         finally:
-            CLOSURE_SNAPSHOT.reset(token)
+            CONFIRM_SNAPSHOT.reset(token)
         return False, ""
-    if CLOSURE_SNAPSHOT.get() != snapshot:
+    if CONFIRM_SNAPSHOT.get() != snapshot:
         return False, "Результат изменился или подтверждение устарело. Откройте статус публикации заново."
     if not core._claim(did, "pending", "expired"):
         return False, core.BUSY
@@ -362,15 +378,20 @@ def _pending_targets(targets, marks, progress):
 
 async def _confirm_retry(adapter, user_id, did, attempt, risky):
     core._set(did, status="pending")  # черновик снова рабочий: кнопки ниже
-    summary, rows = core.publication_view(core.get(did), adapter)
-    await adapter.send_menu(
-        str(user_id),
-        summary + f"\n\n⚠️ Прошлая публикация в {', '.join(map(_label, risky))} оборвалась: пост мог выйти.\n"
-        "Проверьте канал. Если пост или недостающий текст уже там — подтвердите это кнопкой. "
-        "Если его нет — разрешите повторную отправку.",
-        [[("✅ Опубликовать ещё раз", f"d:okforce:{did}:{attempt}")],
-         *(row for row in rows if row[0][1] != f"d:ok:{did}:{attempt}"),
-         [("↩️ Не публиковать (пост остаётся на согласовании)", f"d:delno:{did}:{attempt}")]])
+    d = core.get(did)
+    summary, rows = core.publication_view(d, adapter)
+    token = CONFIRM_SNAPSHOT.set(publication_snapshot(d))
+    try:
+        await adapter.send_menu(
+            str(user_id),
+            summary + f"\n\n⚠️ Прошлая публикация в {', '.join(map(_label, risky))} оборвалась: пост мог выйти.\n"
+            "Проверьте канал. Если пост или недостающий текст уже там — подтвердите это кнопкой. "
+            "Если его нет — разрешите повторную отправку.",
+            [[("✅ Опубликовать ещё раз", f"d:okforce:{did}:{attempt}")],
+             *(row for row in rows if row[0][1] != f"d:ok:{did}:{attempt}"),
+             [("↩️ Не публиковать (пост остаётся на согласовании)", f"d:delno:{did}:{attempt}")]])
+    finally:
+        CONFIRM_SNAPSHOT.reset(token)
     return False, ""
 
 
@@ -412,7 +433,7 @@ def _publication_error(did, target, marks, previous, exc):
         tail = "Медиа опубликовано. После устранения ошибки нажмите «Дослать текст»."
     elif _platform(name) == "tg" and tg_progress.get("media"):
         tail = "Медиа опубликовано. Проверьте, появился ли текст, прежде чем подтверждать повтор."
-    elif sure:
+    elif sure and previous != "unknown":
         tail = "Пост не вышел: исправьте причину и нажмите ✅ ещё раз."
     else:
         tail = "Пост мог всё же выйти — проверьте канал, прежде чем нажимать ✅ снова."
@@ -457,6 +478,9 @@ async def _publish_inner(adapter: core.Adapter, user_id, did: int, attempt: int,
     if d["attempts"] != attempt:
         core._set(did, status="pending")
         return False, core.STALE_DRAFT_NOTICE
+    if force and CONFIRM_SNAPSHOT.get() is not None and CONFIRM_SNAPSHOT.get() != publication_snapshot(d):
+        core._set(did, status="pending")
+        return False, "Результат изменился или подтверждение устарело. Откройте статус публикации заново."
 
     targets = core.publication_targets(d, adapter)
     channels = core.publication_channels(targets)
@@ -486,6 +510,8 @@ async def _publish_inner(adapter: core.Adapter, user_id, did: int, attempt: int,
     if risky and not force:
         return await _confirm_retry(adapter, user_id, did, attempt, risky)
 
+    if todo:
+        core._set(did, publish_seq=d["publish_seq"] + 1)
     for target in todo:
         error = await _send_channel(d, target, posts[target.name], marks)
         if error:

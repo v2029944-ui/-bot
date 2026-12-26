@@ -3,6 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
+import pytest
 from aiogram.exceptions import TelegramForbiddenError
 from aiogram.methods import SendMessage
 from conftest import run
@@ -187,6 +188,62 @@ def test_text_resume_leaves_other_unsent_channels_pending(mx, llm, png, monkeypa
     assert not mx.sent("publish")
     assert sender.bot.media == [-200] and len(sender.bot.text) == 2
     assert core.get(did)["status"] == "pending"
+
+
+@pytest.mark.parametrize("first_group_succeeds", [True, False])
+def test_force_retry_expires_after_another_admin_sends(llm, png, monkeypatch, first_group_succeeds):
+    async def scenario():
+        adapter = max_.Max("token", "-1,-2", ["5"], ["9"], admins=["5", "6"])
+        core.ADAPTERS["max"] = adapter
+        api = Api()
+        deliveries = []
+
+        async def publish(self, *args, **kwargs):
+            deliveries.append(self.channel)
+            if not first_group_succeeds or self.channel == "-2":
+                raise TimeoutError("таймаут")
+
+        async def upload(path):
+            return "photo-token"
+
+        async def prompt(uid):
+            await core.on_action(adapter, str(uid), "okyes", did, 1)
+            return next(b["payload"] for b in buttons(api.of("POST")[-1][3])
+                        if b["payload"].startswith(f"d:okforce:{did}:1:"))
+
+        async def click(uid, payload):
+            await adapter.on_callback({"callback_id": "test", "user": {"user_id": uid}, "payload": payload})
+
+        monkeypatch.setattr(max_.Max, "publish", publish)
+        monkeypatch.setattr(adapter, "_upload_image", upload)
+        await adapter.http.aclose()
+        async with httpx.AsyncClient(base_url=max_.API, transport=httpx.MockTransport(api.handler)) as client:
+            adapter.http = client
+            did = await core.submit(adapter, "9", "Автор", "Описание", png)
+            core._set(did, published_to="max?", publication_channels='{"max":"-1","max_2":"-2"}')
+            old = await prompt(5)
+            await click(6, await prompt(6))
+            expected = ["-1", "-2"] if first_group_succeeds else ["-1"]
+            assert deliveries == expected
+            await click(5, old)
+            assert deliveries == expected and core.get(did)["status"] == "pending"
+            await click(5, await prompt(5))
+            assert deliveries == [*expected, expected[-1]]
+
+    run(scenario())
+
+
+def test_finish_after_crash_never_sends_incomplete_or_completed_channels(mx, llm, png):
+    did = run(core.submit(mx, "9", "Автор", "Описание", png))
+    core._set(did, published_to="max,tg?", publication_channels='{"max":"-1","tg":"-2"}')
+    assert not run(core.on_action(mx, "5", "pubfinish", did, 1))[0]
+    assert core.get(did)["status"] == "pending"
+    core._set(did, status="publishing", publish_progress='{"tg":{"media":true,"text":true}}')
+    core.startup()
+    run(core.on_action(mx, "5", "pubstatus", did, 1))
+    assert [p for row in mx.sent("menu")[-1][3] for _, p in row] == [f"d:pubfinish:{did}:1"]
+    assert run(core.on_action(mx, "5", "pubfinish", did, 1))[0]
+    assert core.get(did)["status"] == "published" and not mx.sent("publish")
 
 
 def test_close_partial_publication_requires_one_use_admin_confirmation(llm, png, monkeypatch):

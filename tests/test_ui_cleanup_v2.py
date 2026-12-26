@@ -36,6 +36,33 @@ def test_failed_delete_is_queued_and_retried():
     run(scenario())
 
 
+@pytest.mark.parametrize("status", [403, 405])
+def test_forbidden_menu_delete_stops_old_and_new_retries_without_forgetting_ui(status):
+    async def scenario():
+        requests = []
+
+        async def handler(request):
+            requests.append(request.url.params["message_id"])
+            return httpx.Response(status, request=request, text="denied")
+
+        ad = max_.Max("token", "-1", [], [], admins=["1"])
+        await ad.http.aclose()
+        async with httpx.AsyncClient(base_url=max_.API, transport=httpx.MockTransport(handler)) as client:
+            ad.http = client
+            ad._ui_set("1", menu="old")
+            ad._queue_ui_cleanup("delete", "old", "1")
+            core.db.execute("INSERT INTO max_notices(mid,uid,remaining) VALUES('notice','1',0)")
+            core.db.commit()
+            assert await ad._delete("notice", "1") is None
+            assert not core.db.execute("SELECT 1 FROM max_notices WHERE mid='notice'").fetchone()
+            await ad._process_ui_cleanup()
+            assert not core.db.execute("SELECT 1 FROM max_ui_cleanup WHERE op='delete'").fetchone()
+            assert ad._ui("1")["menu"] == "old"
+            assert requests == ["notice", "old"]
+
+    run(scenario())
+
+
 def test_delete_404_is_success_and_not_requeued():
     async def scenario():
         async def handler(request):
