@@ -4,7 +4,7 @@ import asyncio
 import io
 import logging
 import os
-import resource
+import shlex
 import subprocess
 import sys
 import time
@@ -155,6 +155,7 @@ def _png(size, mode="1"):
 
 
 def test_huge_png_is_rejected_by_header_without_memory_spike():
+    resource = pytest.importorskip("resource")
     data = _png((10000, 10000))  # 100 Мпикс, файл ~11 КБ
     before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     with pytest.raises(core.BadImage, match="разрешение"):
@@ -220,7 +221,7 @@ def test_updater_installs_new_requirements_into_separate_folder(tmp_path):
     git(origin, "add", "."), git(origin, "commit", "-qm", "v2")
     data = tmp_path / "data"
     data.mkdir()
-    check = f"{sys.executable} -c \"import os,sys; sys.exit(0 if os.sep + 'libs' in os.environ['PYTHONPATH'] else 1)\""
+    check = shlex.join([sys.executable, "-c", "import os,sys; sys.exit(0 if os.sep + 'libs' in os.environ['PYTHONPATH'] else 1)"])
     p = subprocess.run([sys.executable, os.path.join(root, "updater.py")], capture_output=True, text=True,
                        env={**os.environ, "CODE_DIR": str(code), "DATA_DIR": str(data), "UPDATE_TEST_CMD": check,
                             "GITHUB_BRANCH": "main"})

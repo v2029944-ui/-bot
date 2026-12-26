@@ -364,9 +364,14 @@ class Max(core.Adapter):
                 raise RuntimeError("MAX не подтвердил удаление сообщения")
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code != 404:
-                if review_cleanup and exc.response.status_code in (403, 405):
-                    log.warning("MAX запретил удаление карточки %s", mid)
-                    return None  # удаление недоступно, попробуем снять кнопки
+                if exc.response.status_code in (403, 405):
+                    log.warning("MAX запретил удаление сообщения (HTTP %s)", exc.response.status_code)
+                    if not review_cleanup:
+                        # Do not retry a forbidden deletion on every new private message.
+                        # Keep the actual menu/card tracking: the message still exists.
+                        core.db.execute("DELETE FROM max_notices WHERE mid=?", (mid,))
+                        core.db.commit()
+                    return None  # для карточки отдельно попробуем снять кнопки
                 if queue_on_fail:
                     self._queue_ui_cleanup("delete", mid, uid)
                 log.warning("не удалось удалить сообщение %s", mid, exc_info=True)
@@ -642,7 +647,8 @@ class Max(core.Adapter):
             op, mid, uid = row["op"], row["mid"], row["uid"] or None
             attempts = row["attempts"] + 1
             if op == "delete":
-                ok = await self._delete(mid, uid, queue_on_fail=False)
+                # Only a transient failure (False) needs another DELETE.
+                ok = (await self._delete(mid, uid, queue_on_fail=False)) is not False
             elif op in ("delete_review", "strip_review", "hide_review"):
                 if loop.time() >= review_deadline:
                     continue
@@ -727,7 +733,8 @@ class Max(core.Adapter):
                     draft = core.get(int(issued[0].split(":")[2]))
                     channels = json.loads((draft or {}).get("publication_channels") or "{}")
                 dialog_state.PendingMap(core.db, "confirmation_channels")[key] = {
-                    p: publication.CLOSURE_SNAPSHOT.get() if p.startswith("d:pubcloseyes:") else channels for p in issued}
+                    p: publication.CONFIRM_SNAPSHOT.get() if p.startswith(("d:pubcloseyes:", "d:okforce:")) else channels
+                    for p in issued}
         buttons = [list(row) for row in base_buttons]
         if with_admin and not any(spaces.payload(b) == "m:admin" for row in buttons for b in row):
             # Кнопка стоит только под последним сообщением: при отправке нового она убирается из прежнего.
@@ -1049,7 +1056,10 @@ class Max(core.Adapter):
             target = {"user_id": self.channel.split(":", 1)[1]}  # в личку
         else:
             target = {"chat_id": self.channel}  # группа или канал
-        await self._send(target, post, photo, video=video, media=media, admin_menu=False)
+        response = await self._send(target, post, photo, video=video, media=media, admin_menu=False)
+        mid = _mid(response)
+        if not isinstance(mid, str) or not mid.strip():
+            raise RuntimeError("MAX не вернул идентификатор опубликованного сообщения.")
 
     async def notify(self, user_id, text):
         if rows := core.input_rows(self, user_id):
@@ -1668,7 +1678,7 @@ class Max(core.Adapter):
 
     async def _consume_confirmation(self, uid, payload, review_inbox):
         expected_channels = None
-        closure_snapshot = None
+        confirm_snapshot = None
         if not review_inbox and not payload.startswith(("m:proleok:", "m:pdelok:")):
             dialog_state.PendingMap(core.db, "people_confirmation").pop((self.name, str(uid)), None)
         parts = payload.split(":")
@@ -1677,19 +1687,23 @@ class Max(core.Adapter):
             if len(parts) != 5 or payload not in pending:
                 await self.notify(uid, "Это подтверждение больше не действует. Откройте пост и подтвердите действие заново.")
                 return None
-            if parts[1] in ("okyes", "okforce"):
+            if parts[1] == "okyes":
                 expected_channels = dialog_state.PendingMap(core.db, "confirmation_channels").get((self.name, str(uid)), {}).get(payload)
                 if expected_channels is None:
                     self._clear_confirmation(uid)
                     await self.notify(uid, "Откройте новое подтверждение публикации: прежнее не содержит получателей.")
                     return None
-            elif parts[1] == "pubcloseyes":
-                closure_snapshot = dialog_state.PendingMap(core.db, "confirmation_channels").get((self.name, str(uid)), {}).get(payload)
+            elif parts[1] in ("pubcloseyes", "okforce"):
+                confirm_snapshot = dialog_state.PendingMap(core.db, "confirmation_channels").get((self.name, str(uid)), {}).get(payload)
+                if not confirm_snapshot or "publish_seq" not in confirm_snapshot:
+                    self._clear_confirmation(uid)
+                    await self.notify(uid, "Подтверждение устарело. Откройте статус публикации заново.")
+                    return None
             self._clear_confirmation(uid)  # consume before the first await/mutation
             payload = ":".join(parts[:4])
         elif not review_inbox:
             self._clear_confirmation(uid)  # cancellation or another menu supersedes the prompt
-        return payload, expected_channels, closure_snapshot
+        return payload, expected_channels, confirm_snapshot
 
     def _callback_navigation(self, uid, pressed, payload, review_inbox, model_menu, act):
         from services.menus import COMMON_RULE_ACTIONS, MANAGEMENT_ACTIONS
@@ -1754,11 +1768,11 @@ class Max(core.Adapter):
         confirmation = await self._consume_confirmation(uid, payload, review_inbox)
         if confirmation is None:
             return
-        payload, expected_channels, closure_snapshot = confirmation
+        payload, expected_channels, confirm_snapshot = confirmation
         ctx = self._callback_navigation(uid, pressed, payload, review_inbox, model_menu, act)
         token = _NAV.set(ctx)
         channel_token = publication.EXPECTED_CHANNELS.set(expected_channels)
-        closure_token = publication.CLOSURE_SNAPSHOT.set(closure_snapshot)
+        confirm_token = publication.CONFIRM_SNAPSHOT.set(confirm_snapshot)
         try:
             if pressed and pressed == self._ui(uid)["menu"] and payload.startswith("d:") and not ctx.get("inline_mid"):
                 await self._delete(pressed, uid)
@@ -1774,7 +1788,7 @@ class Max(core.Adapter):
         finally:
             _NAV.reset(token)
             publication.EXPECTED_CHANNELS.reset(channel_token)
-            publication.CLOSURE_SNAPSHOT.reset(closure_token)
+            publication.CONFIRM_SNAPSHOT.reset(confirm_token)
         if text:
             await self.notify(uid, text)
         if ok:

@@ -1,10 +1,13 @@
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from conftest import run
 
+import core
 import max_
 import max_queue
 
@@ -88,6 +91,36 @@ def test_upload_failure_is_definitely_not_sent(monkeypatch, tmp_path):
             await adapter.publish(str(photo), "post")
         assert adapter.not_sent(caught.value)
         await adapter.http.aclose()
+
+    run(scenario())
+
+
+def test_missing_max_message_id_keeps_draft_and_requires_confirmation(mx, llm, png, monkeypatch):
+    async def scenario():
+        did = await core.submit(mx, "9", "Автор", "Описание работы", png)
+        adapter = max_.Max("token", "-101,-102", ["5"], ["9"], admins=["5"])
+        core.ADAPTERS["max"] = adapter
+        monkeypatch.setattr(adapter, "_upload_image", AsyncMock(return_value="photo-token"))
+        monkeypatch.setattr(adapter, "send_menu", mx.send_menu)
+        sent = []
+
+        async def handler(request):
+            assert request.method == "POST" and request.url.path == "/messages"
+            sent.append(request.url.params["chat_id"])
+            if sent[-1] == "-102":
+                return httpx.Response(200, json={})
+            return httpx.Response(200, json={"message": {"body": {"mid": "m1"}}})
+
+        await adapter.http.aclose()
+        async with httpx.AsyncClient(base_url=max_.API, transport=httpx.MockTransport(handler)) as client:
+            adapter.http = client
+            assert not (await core.on_action(adapter, "5", "okyes", did, 1))[0]
+            draft = core.get(did)
+            assert draft["status"] == "pending" and draft["post"] and Path(draft["photo"]).is_file()
+            assert core._parse_marks(draft["published_to"]) == {"max": "done", "max_2": "unknown"}
+            assert not (await core.on_action(adapter, "5", "okyes", did, 1))[0]
+            assert any(data == f"d:okforce:{did}:1" for row in mx.sent("menu")[-1][3] for _, data in row)
+            assert sent == ["-101", "-102"]
 
     run(scenario())
 

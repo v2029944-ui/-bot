@@ -5,6 +5,7 @@
 Результат кладётся в data/update_result.json, бот сообщает его админу при запуске."""
 import hashlib
 import json
+import locale
 import os
 import re
 import shlex
@@ -91,6 +92,11 @@ def candidate_test_env(pypath: str, data_dir: Path) -> dict[str, str]:
     """Minimal environment for candidate tests; production secrets and HOME stay out."""
     keep = ("PATH", "LANG", "LC_ALL", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE")
     env = {name: os.environ[name] for name in keep if os.environ.get(name)}
+    if os.name == "nt":
+        # Winsock needs SystemRoot. Match the text-mode reader even when the
+        # parent runs in UTF-8 mode and the child defaults to a local code page.
+        env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+        env["PYTHONIOENCODING"] = locale.getpreferredencoding(False)
     base = data_dir.parent
     home, temp = base / "candidate-home", base / "candidate-tmp"
     home.mkdir(parents=True, exist_ok=True)

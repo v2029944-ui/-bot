@@ -138,6 +138,8 @@ async def _publication_action(adapter, user_id, action, d):
         return False, ""
     if action in ("pubclose", "pubcloseyes"):
         return await publication.close_publication(d, adapter, user_id, confirm=action == "pubcloseyes")
+    if action == "pubfinish":
+        return await publication.finish_completed(d, adapter, user_id)
     if action == "sendtext":
         return await core._publish(adapter, user_id, did, attempt, text_only=True)
     if action.startswith("seen_"):

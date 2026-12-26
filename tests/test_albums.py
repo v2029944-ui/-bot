@@ -64,7 +64,7 @@ def test_mixed_album_max_approval_and_both_channels(png, clip, llm, monkeypatch)
     async def call(method, path, **kw):
         assert path == "/messages"
         messages.append(kw)
-        return {}
+        return {"message": {"body": {"mid": "m1"}}} if "chat_id" in kw["params"] else {}
 
     monkeypatch.setattr(mx, "_upload_image", upload)
     monkeypatch.setattr(mx, "_upload_video", upload)

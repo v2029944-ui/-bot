@@ -43,7 +43,8 @@ def test_definite_failure_allows_plain_retry(monkeypatch, llm, png):
 def test_definite_failure_keeps_earlier_unknown_mark(monkeypatch, llm, png):
     tg, mx, did = setup(monkeypatch, llm, png, [Timeout("обрыв"), Refused("нет прав")])
     run(core.on_action(tg, "1", "okyes", did, 1))      # 1-я попытка: неизвестно
-    run(core.on_action(tg, "1", "okforce", did, 1))  # 2-я: сервис отказал
+    _, text = run(core.on_action(tg, "1", "okforce", did, 1))  # 2-я: сервис отказал
+    assert "мог всё же выйти" in text and "Пост не вышел" not in text
     assert core._parse_marks(core.get(did)["published_to"]).get("max") == "unknown"  # пометка не потеряна
     run(core.on_action(tg, "1", "okyes", did, 1))
     assert "оборвалась" in tg.sent("menu")[-1][2]

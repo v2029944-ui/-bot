@@ -795,6 +795,59 @@ def test_enable_and_disable_telegram_for_individual_space(runtime, monkeypatch):
     assert "tg" in spaces.root().adapters
 
 
+@pytest.mark.parametrize("token", ["", "broken"])
+def test_disable_telegram_when_child_cannot_start(runtime, monkeypatch, token):
+    from aiogram.utils.token import TokenValidationError
+
+    ad, _ = runtime
+    monkeypatch.setenv("TG_TOKEN", "123456:ABCDEF")
+    sid = create(ad, maximum="-101,-102", telegram="-201,-202")["id"]
+    run(spaces.close())
+    monkeypatch.setenv("TG_TOKEN", token)
+    with pytest.raises((ValueError, TokenValidationError)):
+        spaces.get(sid)
+    assert spaces.settings_record(sid)["state"] == "failed"
+    run(core.on_menu(ad, "1", f"m:space_edit:{sid}:tg_channel"))
+    run(core.on_text(ad, "1", "-"))
+    payload = spaces.settings_state()[("max", "1")]["payload"]
+    assert "сохранены" in run(core.on_menu(ad, "1", payload))[0]
+    row = spaces.settings_record(sid)
+    assert row["state"] == "ready" and not row["error"] and row["tg_channel"] is None
+    assert set(spaces.OPEN[sid].memory["ADAPTERS"]) == {"max"}
+    run(spaces.close())
+    assert spaces.get(sid).memory["ADAPTERS"]["max"].channel == "-101,-102"
+
+
+def test_failed_child_cannot_drop_telegram_during_partial_publication(runtime, monkeypatch):
+    ad, _ = runtime
+    monkeypatch.setenv("TG_TOKEN", "123456:ABCDEF")
+    sid = create(ad, telegram="-201,-202")["id"]
+    db = spaces.get(sid).db
+    db.execute("INSERT INTO drafts(platform,status,published_to,created) VALUES('max','pending','tg?',?)", (time.time(),))
+    db.commit()
+    run(spaces.close())
+    monkeypatch.delenv("TG_TOKEN")
+    with pytest.raises(ValueError, match="TG_TOKEN"):
+        spaces.get(sid)
+    payload = preview(ad, sid, "Компания 11\n11\n-101\n-")
+    assert "незавершённая" in run(core.on_menu(ad, "1", payload))[0]
+    row = spaces.settings_record(sid)
+    assert row["state"] == "failed" and row["tg_channel"] == "-201,-202"
+    assert sid not in spaces.OPEN
+
+
+def test_invalid_token_rejected_before_enabling_numeric_channels(runtime, monkeypatch):
+    ad, messages = runtime
+    sid = create(ad)["id"]
+    monkeypatch.setenv("TG_TOKEN", "broken")
+    run(core.on_menu(ad, "1", f"m:space_edit:{sid}:tg_channel"))
+    run(core.on_text(ad, "1", "-201,-202"))
+    assert "TG_TOKEN" in messages[-1][1] and "broken" not in messages[-1][1]
+    assert spaces.settings_state()[("max", "1")]["waiting"]
+    assert spaces.settings_record(sid)["tg_channel"] is None
+    assert "tg" not in spaces.OPEN[sid].memory["ADAPTERS"]
+
+
 @pytest.mark.parametrize("mark", ["max", "max?"])
 def test_partial_or_unknown_publication_blocks_destination_change(runtime, mark):
     ad, _ = runtime
@@ -1234,6 +1287,90 @@ def test_status_aggregates_active_spaces_and_scopes_workspace_view(runtime, llm,
         work_zero, _ = run(core.on_menu(ad, "1", "m:status:workspace"))
         assert "На согласовании: 1" in work_zero and "опубликовано за неделю: 1" in work_zero
     assert not llm.calls
+
+
+@pytest.mark.parametrize(("maximum", "telegram", "expected"), [
+    ("-101, -102", "@Channel_News, -202", ("-101,-102", "-201,-202")),
+    ("-101, -102", "-201, -202", ("-101,-102", "-201,-202")),
+    ("user:11", "user:22", ("user:11", "user:22")),
+    ("-101", "@Channel_News", ("-101", "@Channel_News")),
+])
+def test_bootstrap_addresses_survive_first_root_rename(runtime, monkeypatch, maximum, telegram, expected):
+    import main
+
+    ad, _ = runtime
+    monkeypatch.setenv("MAX_CHANNEL", maximum)
+    monkeypatch.setenv("TG_CHANNEL", telegram)
+    monkeypatch.setenv("TG_TOKEN", "123456:ABCDEF")
+    resolve = AsyncMock(return_value="-201")
+    monkeypatch.setattr(tg.Telegram, "resolve_channel_id", resolve)
+    ad.channel, target = run(main._startup_channels(None, False))
+    spaces.root().adapters["tg"] = tg.Telegram("123456:ABCDEF", target)
+    run(core.on_menu(ad, "1", "m:space_edit:0:name"))
+    run(core.on_text(ad, "1", "Новое имя"))
+    payload = spaces.settings_state()[("max", "1")]["payload"]
+    assert "сохранены" in run(core.on_menu(ad, "1", payload))[0]
+    saved = spaces.configured_root(spaces.root().db)
+    assert saved["name"] == "Новое имя"
+    monkeypatch.setenv("MAX_CHANNEL", "-1,-1")
+    monkeypatch.setenv("TG_CHANNEL", "@unused, -203")
+    assert run(main._startup_channels(saved, False)) == expected
+    if telegram.startswith("@") and "," in telegram:
+        resolve.assert_awaited_once_with("@channel_news")
+    else:
+        resolve.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("maximum", "telegram", "invalid"), [
+    ("-101, -101", "-201", "MAX_CHANNEL"),
+    ("-101, ", "-201", "MAX_CHANNEL"),
+    ("-1,-2,-3,-4,-5,-6,-7,-8,-9", "-201", "MAX_CHANNEL"),
+    ("-101", "@Channel_News, @channel_news", "TG_CHANNEL"),
+    ("-101", "@Channel_News, -201", "TG_CHANNEL"),
+])
+def test_invalid_bootstrap_lists_are_ignored_only_in_management_mode(monkeypatch, maximum, telegram, invalid):
+    import main
+
+    monkeypatch.setenv("MAX_CHANNEL", maximum)
+    monkeypatch.setenv("TG_CHANNEL", telegram)
+    monkeypatch.setenv("TG_TOKEN", "123456:ABCDEF")
+    resolve = AsyncMock(return_value="-201")
+    monkeypatch.setattr(tg.Telegram, "resolve_channel_id", resolve)
+    assert run(main._startup_channels(None, True)) == ("", None)
+    resolve.assert_not_awaited()
+    with pytest.raises(SystemExit, match=invalid):
+        run(main._startup_channels(None, False))
+
+
+def test_legacy_saved_csv_uses_resolved_channels_on_restart_and_rename(runtime, monkeypatch):
+    import main
+
+    ad, _ = runtime
+    monkeypatch.setenv("TG_TOKEN", "123456:ABCDEF")
+    monkeypatch.setattr(tg.Telegram, "resolve_channel_id", AsyncMock(return_value="-201"))
+    spaces.persist_root(["Команда", "1", "-101, -102", "@Channel_News, -202"])
+    spaces.root().db.commit()
+    primary = spaces.configured_root(spaces.root().db)
+    ad.channel, target = run(main._startup_channels(primary, False))
+    assert (ad.channel, target) == ("-101,-102", "-201,-202")
+    spaces.root().adapters["tg"] = tg.Telegram("123456:ABCDEF", target)
+    run(core.on_menu(ad, "1", "m:space_edit:0:name"))
+    run(core.on_text(ad, "1", "Новое имя"))
+    payload = spaces.settings_state()[("max", "1")]["payload"]
+    assert "сохранены" in run(core.on_menu(ad, "1", payload))[0]
+    assert spaces.configured_root(spaces.root().db)["tg_channel"] == "-201,-202"
+    with pytest.raises(SystemExit, match="одной группы"):
+        run(main._startup_channels({**primary, "tg_channel": "@Channel_News,-201"}, False))
+
+
+def test_invalid_legacy_address_cannot_corrupt_root_on_first_rename(runtime):
+    ad, messages = runtime
+    ad.channel = "bad-address"
+    run(core.on_menu(ad, "1", "m:space_edit:0:name"))
+    run(core.on_text(ad, "1", "Новое имя"))
+    assert "адреса" in messages[-1][1]
+    assert spaces.settings_state()[("max", "1")]["waiting"]
+    assert spaces.configured_root(spaces.root().db) is None
 
 
 def test_primary_space_preserves_telegram_username_and_rejects_corrupt_config(runtime, monkeypatch):

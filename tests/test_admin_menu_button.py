@@ -53,7 +53,7 @@ def test_employees_approvers_and_publications_do_not_get_admin_button():
 
         async def handler(request):
             bodies.append(json.loads(request.content))
-            return httpx.Response(200, json={})
+            return httpx.Response(200, json={"message": {"body": {"mid": f"m{len(bodies)}"}}})
 
         await adapter.http.aclose()
         adapter.http = httpx.AsyncClient(base_url=max_.API, transport=httpx.MockTransport(handler))

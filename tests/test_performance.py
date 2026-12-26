@@ -33,7 +33,7 @@ def test_reviewers_and_publication_share_upload_then_clear_cache(monkeypatch, pn
             return "shared-token"
 
         async def call(*args, **kwargs):
-            return {}
+            return {"message": {"body": {"mid": "m1"}}} if "chat_id" in kwargs.get("params", {}) else {}
 
         monkeypatch.setattr(adapter, "_upload_image", upload)
         monkeypatch.setattr(adapter, "call", call)
@@ -85,7 +85,7 @@ def test_explicit_attachment_rejection_refreshes_token_once(monkeypatch, tmp_pat
                 request = httpx.Request(method, "https://platform-api2.max.ru/messages")
                 response = httpx.Response(400, json={"code": "attachment.invalid"}, request=request)
                 raise httpx.HTTPStatusError("invalid", request=request, response=response)
-            return {}
+            return {"message": {"body": {"mid": "m1"}}}
 
         monkeypatch.setattr(adapter, "_upload_image", upload)
         monkeypatch.setattr(adapter, "call", call)
