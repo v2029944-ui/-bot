@@ -20,7 +20,7 @@ from services import monitoring, review, review_media, unassigned, video_analysi
 SERVICE_ACTIONS = {"service", "video_model", "video_model_set", *video_analysis.MODE_ACTIONS}
 MANAGEMENT_ACTIONS = {
     "admin", "menu", "status", "check_llm", "inbox", "inretry", "upd", "updgo", "channels",
-    "spaces", "space_add", "space", "space_fields", "space_edit", "space_save", "space_check",
+    "spaces", "space_add", "space", "space_fields", "space_edit", "space_save", "space_check", "directory", "contacts", "groups",
     "spaces_archive", "space_delete", "space_delete_archived", "space_restore", "space_apply", "unassigned", *SERVICE_ACTIONS,
 }
 COMMON_RULE_ACTIONS = {"common_rules", "common_rules_set", "common_rule_set", "common_add", "common_del",
@@ -114,6 +114,8 @@ def cancel_input(adapter, uid, payload):
     if "member" in state:
         return core.people_view(adapter)
     if "settings" in state:
+        if "directory_input" in state["settings"]:
+            return spaces.view()
         return spaces.settings_card(state["settings"]["sid"])
     if "create" in state:
         return spaces.view()
@@ -254,6 +256,17 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
         return await spaces.settings_menu(adapter, uid, payload, parts)
     if act == "space_apply":
         return await spaces.lifecycle_menu(adapter, uid, payload, parts)
+    if act in ("directory", "contacts", "groups"):
+        from services import directory
+        if not spaces.INSTALLED or not core.is_global_admin(adapter, uid):
+            return "⛔ Справочники доступны только главному администратору.", None
+        action = directory.resolve(adapter, uid, payload, parts)
+        if not action:
+            return directory.STALE
+        clear_input(adapter, uid, include_root=True)
+        comparison.picker_state().pop((adapter.name, uid), None)
+        dialog_state.PendingMap(core.db, "people_confirmation").pop((adapter.name, uid), None)
+        return await directory.menu(adapter, uid, action)
     if not models:
         comparison.picker_state().pop((adapter.name, uid), None)
     clear_input(adapter, uid, include_root=True)
@@ -373,7 +386,8 @@ async def _navigation_menu(adapter, uid, act, parts, payload):
     if act in SERVICE_ACTIONS:
         return _service_menu(adapter, uid, parts)
     if act == "channels":
-        return await spaces.channels_menu(adapter, uid, parts)
+        from services import channels
+        return await channels.report(adapter, uid, parts)
     if act in ("member", "space_member", "inv", "invn"):  # старые кнопки ведут в действующее добавление
         if not core.is_admin(adapter, uid):
             return "⛔ Людей добавляет только администратор пространства.", None
@@ -389,7 +403,10 @@ async def _navigation_menu(adapter, uid, act, parts, payload):
         if act == "space_add":
             spaces.select_for_user(uid, 0)
             spaces.WAITING_CREATE.add(uid)
-            return spaces.input_help(), input_rows(adapter, uid)
+            rows = input_rows(adapter, uid)
+            if spaces.only_global_admins():
+                rows.append([("📢 Выбрать группы из списка", "m:groups:new")])
+            return spaces.input_help(), rows
         return spaces.view(_menu_page(parts[2:]))
     if act in ("admin", "menu"):
         if spaces.INSTALLED and core.is_global_admin(adapter, uid):

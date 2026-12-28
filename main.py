@@ -14,6 +14,7 @@ import max_queue  # noqa: E402
 import ops  # noqa: E402
 import spaces  # noqa: E402
 from max_ import Max  # noqa: E402
+from services.telegram_discovery import Discovery  # noqa: E402
 from tg import Telegram  # noqa: E402
 
 log = logging.getLogger("main")
@@ -136,13 +137,15 @@ async def main():
         log.info("Управление доступно только аккаунтам из MAX_ADMINS")
     elif core.ADAPTERS["max"].allowed is None:
         log.warning("MAX_EMPLOYEES пуст: материалы может прислать кто угодно")
-    working = [core.ADAPTERS["max"]]
+    working: list = [core.ADAPTERS["max"]]
     ap = os.getenv("APPROVAL_PLATFORM")
     if ap and ap not in core.ADAPTERS:
         raise SystemExit(f"APPROVAL_PLATFORM={ap}, но этот мессенджер не настроен")
     if ap and core.ADAPTERS[ap].publish_only:
         raise SystemExit(f"APPROVAL_PLATFORM={ap}: этот мессенджер работает только на публикацию")
     spaces.install()
+    if core.env("TG_TOKEN"):
+        working.append(Discovery())
     config = comparison.config()
     models = config["models"] if config["enabled"] else [comparison.default_model()]
     log.info("Нейросеть: %s / %s", core.PROVIDER, ", ".join(models))

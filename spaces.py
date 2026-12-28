@@ -154,6 +154,10 @@ def install():
     root().db.execute("""CREATE TABLE IF NOT EXISTS archived_workspaces (
         id INTEGER PRIMARY KEY, name TEXT, owner TEXT, max_channel TEXT, tg_channel TEXT)""")
     root().db.execute("CREATE TABLE IF NOT EXISTS workspace_routes(uid TEXT PRIMARY KEY, sid INTEGER)")
+    root().db.execute("""CREATE TABLE IF NOT EXISTS directory_chats(
+        platform TEXT,address TEXT,title TEXT,access TEXT,revision INTEGER DEFAULT 0,PRIMARY KEY(platform,address))""")
+    root().db.execute("""CREATE TABLE IF NOT EXISTS max_contacts(
+        uid TEXT PRIMARY KEY,name TEXT,username TEXT,seen REAL)""")
     root().db.execute("DROP INDEX IF EXISTS workspace_max_group")
     root().db.execute("DROP INDEX IF EXISTS workspace_tg_group")
     root().db.commit()
@@ -184,6 +188,8 @@ def install():
         except Exception:
             core.log.exception("не удалось открыть пространство %s; остальные команды продолжают работу", row["id"])
     core.refresh_people(root().adapters["max"])
+    from services import contacts
+    contacts.import_known()
 
 
 def queue_db():
@@ -248,7 +254,9 @@ def _get(sid):
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("PRAGMA busy_timeout=5000")
-        objects = root().db.execute("SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND tbl_name NOT IN ('workspaces','workspace_routes','archived_workspaces','common_rules') ORDER BY type DESC").fetchall()
+        objects = root().db.execute("""SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL
+            AND name NOT LIKE 'sqlite_%' AND tbl_name NOT IN ('workspaces','workspace_routes','archived_workspaces',
+            'common_rules','directory_chats','max_contacts') ORDER BY type DESC""").fetchall()
         for obj in objects:
             if obj["type"] == "table":
                 if not db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (obj["name"],)).fetchone():
@@ -740,8 +748,8 @@ FIELD_LABELS = {"name": "Название", "owner": "Владелец MAX",
 FIELD_PROMPTS = {
     "name": "Пришлите новое название одной строкой (до 80 знаков).",
     "owner": "Пришлите ID нового владельца в MAX.",
-    "max_channel": "Пришлите полный список ID групп MAX через запятую (до 8). Например, -101, -102.",
-    "tg_channel": "Пришлите полный список ID или @username групп Telegram через запятую (до 8). Для отключения пришлите «-».",
+    "max_channel": "Пришлите полный список ID групп MAX через запятую (до 8). Например, -101,-102.",
+    "tg_channel": "Пришлите полный список ID или @имён Telegram через запятую (до 8). Для отключения пришлите «-».",
 }
 INPUT_HELP = ("Отправьте строки:\nНазвание пространства\nID владельца в MAX\nID группы MAX\n"
               "ID или @username группы Telegram (или «-», если Telegram не нужен).\n"
@@ -829,6 +837,7 @@ def normalize_field(field, value):
     if field == "tg_channel" and value in ("", "-"):
         return None
     if field in ("max_channel", "tg_channel"):
+        value = value.replace("−", "-")
         items = [item.strip().lower() for item in value.split(",")]
         if len(items) != len(set(items)):
             raise ValueError("Одна группа указана дважды. Оставьте её в списке один раз.")
@@ -921,6 +930,7 @@ def settings_card(sid):
         return "Пространство не найдено.", None
     buttons = [[("✏️ Изменить настройки", f"m:space_fields:{sid}")]]
     if (sid and row["state"] == "ready") or (not sid and not management_only()):
+        buttons.append([("📢 Выбрать группы и каналы", f"m:groups:{sid}")])
         buttons.append([("👥 Люди", f"w:{sid}:m:people"), ("⚙️ Настройки постов", f"w:{sid}:m:post_settings")])
     if sid:
         buttons.append([("🗑 Удалить пространство", f"m:space_delete:{sid}")])
@@ -928,15 +938,16 @@ def settings_card(sid):
     return "Пространство: " + _workspace_details(*settings_values(row)), buttons
 
 
-async def check_telegram_channel(sid: int, channel: str | None) -> tuple[str, int | None]:
+async def check_telegram_channel(sid: int, channel: str | None):
     import os
 
     from aiogram.utils.token import TokenValidationError
 
+    from services.channels import Check
     from tg import Telegram
 
     if not channel:
-        return "Telegram: не подключён.", None
+        return Check("Telegram: не подключён.")
     space = OPEN.get(sid)
     telegram = (space.memory["ADAPTERS"] if space else root().adapters).get("tg")
     if isinstance(telegram, Telegram):
@@ -944,113 +955,15 @@ async def check_telegram_channel(sid: int, channel: str | None) -> tuple[str, in
 
     token = os.getenv("TG_TOKEN", "").strip()
     if not token:
-        return "Telegram: для проверки нужен TG_TOKEN.", None
+        return Check("Telegram: для проверки нужен TG_TOKEN.")
     try:
         telegram = Telegram(token, channel)
     except TokenValidationError:
-        return "Telegram: TG_TOKEN задан в неверном формате.", None
+        return Check("Telegram: TG_TOKEN задан в неверном формате.")
     try:
         return await telegram.check_channel(channel)
     finally:
         await telegram.bot.session.close()
-
-
-def _channel_workspaces():
-    rows = [tuple(row) for row in root().db.execute(
-        "SELECT id,name,max_channel,tg_channel FROM workspaces ORDER BY id")]
-    if not management_only():
-        row = settings_record(0)
-        rows.insert(0, (0, row["name"], row["max_channel"], row["tg_channel"]))
-    from itertools import zip_longest
-
-    return [(sid, name, m, t) for sid, name, maximum, telegram in rows
-            for m, t in zip_longest(maximum.split(","), telegram.split(",") if telegram else [])]
-
-
-async def channels_menu(adapter, uid, parts):
-    import secrets
-    from collections import defaultdict
-
-    import core
-    import resources
-
-    if not INSTALLED or not core.is_global_admin(adapter, uid):
-        return "⛔ Все каналы проверяет главный администратор в разделе «Обслуживание».", None
-    controls = [[("🔄 Проверить каналы", "m:channels")], [("← Обслуживание", "m:service")]]
-    state = dialog_state.PendingMap(root().db, "channel_report")
-    key = ("max", str(uid))
-    saved: dict[str, Any] | None
-    if len(parts) == 2:
-        async with resources.slot("channel_check", 1):
-            workspaces = _channel_workspaces()
-            if not workspaces:
-                state.pop(key, None)
-                return "Нет рабочих пространств с каналами для проверки.", controls
-            limit = asyncio.Semaphore(4)
-            has_tg = {sid for sid, _, _, tg in workspaces if tg}
-
-            async def check(sid: int, name: str, maximum: str | None, telegram: str | None):
-                max_result: str | BaseException
-                tg_result: tuple[str, int | None] | BaseException
-                async with limit:
-                    max_result, tg_result = await asyncio.gather(
-                        adapter.check_channel(maximum) if maximum else asyncio.sleep(0, result=""),
-                        check_telegram_channel(sid, telegram), return_exceptions=True)
-                for result in (max_result, tg_result):
-                    if isinstance(result, BaseException) and not isinstance(result, Exception):
-                        raise result
-                if isinstance(max_result, BaseException):
-                    core.log.warning("Не удалось проверить канал MAX пространства %s", sid, exc_info=max_result)
-                    max_result = "MAX: не удалось проверить канал."
-                if isinstance(tg_result, BaseException):
-                    core.log.warning("Не удалось проверить канал Telegram пространства %s", sid, exc_info=tg_result)
-                    tg_result = "Telegram: не удалось проверить канал.", None
-                tg_text, tg_id = tg_result
-                if tg_id is None and telegram and configuration.chat_id(telegram):
-                    tg_id = int(telegram)
-                if telegram is None and sid in has_tg:
-                    tg_text = ""
-                return "\n".join(filter(None, (f"№{sid} · {' '.join(name.split())[:80]}", max_result, tg_text))), tg_id
-
-            checked = await asyncio.gather(*(check(*workspace) for workspace in workspaces))
-            if workspaces != _channel_workspaces():
-                state.pop(key, None)
-                return "Состав пространств или каналы изменились во время проверки. Запустите её ещё раз.", controls
-            teams_by_chat: dict[int | None, list[int]] = defaultdict(list)
-            for (sid, *_), (_, chat_id) in zip(workspaces, checked):
-                if chat_id is not None:
-                    teams_by_chat[chat_id].append(sid)
-            pages: list[str] = []
-            for (sid, *_), (report, chat_id) in zip(workspaces, checked):
-                teams = teams_by_chat[chat_id]
-                if len(teams) > 1:
-                    others = ", ".join(f"№{other}" for other in teams if other != sid)
-                    report += f"\nЭта группа Telegram также подключена в пространстве {others[:300]}."
-                joined = f"{pages[-1]}\n\n{report}" if pages else report
-                if pages and len(joined.encode("utf-16-le")) // 2 <= 3800:
-                    pages[-1] = joined
-                else:
-                    pages.append(report)
-            saved = {"token": secrets.token_urlsafe(8), "count": len({w[0] for w in workspaces}), "pages": pages}
-            state[key] = saved
-        page = 0
-    else:
-        saved = state.get(key)
-        if (len(parts) != 4 or not saved or parts[2] != saved["token"]
-                or not parts[3].isascii() or not parts[3].isdecimal() or len(parts[3]) > 8):
-            return "Отчёт устарел. Запустите проверку каналов ещё раз.", controls
-        page = min(int(parts[3]), len(saved["pages"]) - 1)
-
-    pages = saved["pages"]
-    nav = []
-    if page:
-        nav.append(("← Назад", f"m:channels:{saved['token']}:{page - 1}"))
-    if page + 1 < len(pages):
-        nav.append(("Далее →", f"m:channels:{saved['token']}:{page + 1}"))
-    text = f"Проверка каналов · пространств: {saved['count']}"
-    if len(pages) > 1:
-        text += f" · страница {page + 1} из {len(pages)}"
-    return f"{text}\n\n{pages[page]}", ([nav] if nav else []) + controls
 
 
 def update_in_progress():
@@ -1073,6 +986,9 @@ async def settings_input(adapter, uid, text):
     if not global_admin(uid):
         settings_state().pop(key, None)
         return False
+    if "directory_input" in saved:
+        from services import directory
+        return await directory.receive(adapter, uid, text.strip(), saved["directory_input"])
     if text.strip() in ("/cancel", "/menu", "/admin"):
         settings_state().pop(key, None)
         await adapter.send_menu(uid, *settings_card(saved["sid"]))
@@ -1085,7 +1001,18 @@ async def settings_input(adapter, uid, text):
     try:
         if field:
             values = saved["before"][:]
-            values[FIELDS.index(field)] = normalize_field(field, text)
+            index = FIELDS.index(field)
+            if field in ("max_channel", "tg_channel"):
+                # Mobile clients may trim spaces around a comma or convert a minus sign.
+                append = text.startswith("+")
+                text = text.removeprefix("+").strip()
+                if append and text in ("", "-"):
+                    raise ValueError("После плюса укажите новый адрес группы.")
+                if "," not in text:
+                    text = ",".join(text.split())
+                if append and values[index]:
+                    text = f"{values[index]},{text}"
+            values[index] = normalize_field(field, text)
             validate_settings(values, saved["sid"], saved["before"])
         else:
             values = parse_settings(text, saved["sid"], saved["before"])
@@ -1284,6 +1211,7 @@ async def settings_menu(adapter, uid, payload, parts):
     if parts[1] == "space_fields":
         rows = [[(label, f"m:space_edit:{sid}:{field}")] for field, label in FIELD_LABELS.items()
                 if field != "owner" or not only_global_admins()]
+        rows.append([("📢 Выбрать группы из списка", f"m:groups:{sid}")])
         return f"Что изменить в «{row['name']}»?", rows + [[("← К пространству", f"m:space:{sid}")]]
     field = parts[3] if len(parts) == 4 else None
     if field is not None and (field not in FIELDS or field == "owner" and only_global_admins()):
@@ -1294,7 +1222,12 @@ async def settings_menu(adapter, uid, payload, parts):
     }
     text, _ = settings_card(sid)
     prompt = FIELD_PROMPTS[field] if field else input_help()
-    return text + "\n\n" + prompt, core.input_rows(adapter, uid)
+    buttons = core.input_rows(adapter, uid)
+    if field in ("max_channel", "tg_channel"):
+        example = "+ -102" if field == "max_channel" else "+ @group_name"
+        prompt += f"\nЧтобы добавить одну группу к прежним, поставьте плюс перед новым адресом, например «{example}»."
+        buttons.append([("📢 Выбрать группы из списка", f"m:groups:{sid}")])
+    return text + "\n\n" + prompt, buttons
 
 
 async def lifecycle_menu(adapter, uid, payload, parts):
@@ -1419,6 +1352,7 @@ def view(page=0, archived=False):
     if archived:
         buttons.append([("← Команды и люди", "m:spaces")])
     else:
+        buttons.append([("📢 Группы и каналы", "m:groups"), ("👥 Все пользователи", "m:contacts")])
         buttons.append([("👤 Без пространства", "m:unassigned")])
         buttons.append([("➕ Создать пространство", "m:space_add")])
         if root().db.execute("SELECT 1 FROM archived_workspaces LIMIT 1").fetchone():
@@ -1437,6 +1371,45 @@ def workspace_rows(rows):
         primary = settings_record(0)
         buttons.append([(f"⚙ {primary['name'][:40]}", "m:space:0")])
     return ["Команды и люди" if buttons else "Команды ещё не созданы."], buttons
+
+
+def create_record(parts):
+    import core
+    if parts[1] is None:
+        # SQLite permits multiple NULLs in the existing UNIQUE(owner) column.
+        # An exact replay must reopen the same failed setup, not allocate a new DB.
+        existing = root().db.execute(
+            "SELECT * FROM workspaces WHERE owner IS NULL AND name=? AND max_channel=? AND tg_channel IS ?",
+            (parts[0], parts[2], parts[3])).fetchone()
+        if existing and existing["state"] != "failed":
+            raise ValueError("Пространство с таким названием и группами уже есть. Укажите другое название.")
+    else:
+        existing = root().db.execute("SELECT * FROM workspaces WHERE owner=?", (parts[1],)).fetchone()
+    if existing and existing["state"] == "failed" and settings_values(existing) == parts:
+        sid = existing["id"]
+    else:
+        try:
+            cur = root().db.execute("INSERT INTO workspaces(name,owner,max_channel,tg_channel,state) VALUES(?,?,?,?,'provisioning')", parts)
+            root().db.commit()
+            sid = cur.lastrowid
+        except sqlite3.IntegrityError:
+            root().db.rollback()
+            raise ValueError("Владелец уже привязан к пространству.")
+    try:
+        space = get(sid)
+    except Exception as exc:
+        root().db.execute("UPDATE workspaces SET state='failed',error=? WHERE id=?", (core.err(exc)[:200], sid))
+        root().db.commit()
+        raise ValueError("Не удалось подготовить пространство. После устранения ошибки отправьте те же строки ещё раз.")
+    core.refresh_people(root().adapters["max"])
+    return space
+
+
+def created_card(sid):
+    text, rows = settings_card(sid)
+    rows.append([("➕ Создать ещё одно пространство", "m:space_add")])
+    return ("Пространство создано. Добавьте участников через «Люди». "
+            "Проверьте права бота в группах.\n\n" + text, rows)
 
 
 async def create_input(adapter, uid, text):
@@ -1470,42 +1443,14 @@ async def create_input(adapter, uid, text):
             return True
     if str(uid) not in WAITING_CREATE or not global_admin(uid):
         return True
-    if parts[1] is None:
-        # SQLite permits multiple NULLs in the existing UNIQUE(owner) column.
-        # An exact replay must reopen the same failed setup, not allocate a new DB.
-        existing = root().db.execute(
-            "SELECT * FROM workspaces WHERE owner IS NULL AND name=? AND max_channel=? AND tg_channel IS ?",
-            (parts[0], parts[2], parts[3])).fetchone()
-        if existing and existing["state"] != "failed":
-            await adapter.notify(uid, "Пространство с таким названием и группами уже есть. Укажите другое название.")
-            return True
-    else:
-        existing = root().db.execute("SELECT * FROM workspaces WHERE owner=?", (parts[1],)).fetchone()
-    if existing and existing["state"] == "failed" and settings_values(existing) == parts:
-        sid = existing["id"]
-    else:
-        try:
-            cur = root().db.execute("INSERT INTO workspaces(name,owner,max_channel,tg_channel,state) VALUES(?,?,?,?,'provisioning')", parts)
-            root().db.commit()
-            sid = cur.lastrowid
-        except sqlite3.IntegrityError:
-            root().db.rollback()
-            await adapter.notify(uid, "Владелец уже привязан к пространству.")
-            return True
     try:
-        space = get(sid)
-    except Exception as exc:
-        root().db.execute("UPDATE workspaces SET state='failed',error=? WHERE id=?", (core.err(exc)[:200], sid))
-        root().db.commit()
-        await adapter.notify(uid, "Не удалось подготовить пространство. После устранения ошибки отправьте те же строки ещё раз.")
+        space = create_record(parts)
+    except ValueError as exc:
+        await adapter.notify(uid, core.err(exc))
         return True
     WAITING_CREATE.discard(str(uid))
-    core.refresh_people(root().adapters["max"])
     if parts[1] is None:
-        text, rows = settings_card(sid)
-        rows.append([("➕ Создать ещё одно пространство", "m:space_add")])
-        await adapter.send_menu(uid, "Пространство создано. Добавьте участников через «Люди». "
-                                "Проверьте права бота в группах.\n\n" + text, rows)
+        await adapter.send_menu(uid, *created_card(space.id))
         return True
     await adapter.send_menu(uid, "Пространство создано. Бот должен иметь право публикации в каждой указанной группе.\n" + view()[0], view()[1])
     try:
