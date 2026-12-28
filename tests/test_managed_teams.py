@@ -122,6 +122,22 @@ def test_retry_failed_creation_and_reject_duplicate(managed, monkeypatch):
     assert core.db.execute("SELECT COUNT(*) FROM workspaces").fetchone()[0] == 1
 
 
+def test_admin_menu_shows_review_controls_and_sender_can_still_choose_team(managed):
+    ad, messages = managed
+    teams = [add_team(ad, "Север\n-101"), add_team(ad, "Юг\n-102")]
+    for team in teams:
+        add_member(team, "77")
+
+    run(ad.handle(spaces.stamp(message("/admin", 1))))
+    assert [action for row in messages[-1][2] for _, action in row] == [
+        "m:pending:all:0", "m:spaces", "m:common_rules", "m:service",
+    ]
+    run(ad.handle(spaces.stamp(message("/menu", 77))))
+    assert [action for row in messages[-1][2] for _, action in row] == [
+        f"w:0:m:send_team:{team.id}" for team in teams
+    ]
+
+
 def test_team_selection_is_private_persistent_and_separate_from_admin_navigation(managed):
     ad, messages = managed
     first = add_team(ad, "Север\n-101")
