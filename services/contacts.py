@@ -53,21 +53,28 @@ def _adapter(sid):
 
 
 def _label(row):
-    return (row["name"] or row["username"] or "Без имени")[:38] + " · " + row["uid"]
+    name = row["name"] or row["username"] or "Без имени"
+    return f"{name[:36]} · {row['uid']}" if name != row["uid"] else f"ID MAX {row['uid']}"
 
 
 def listing(uid, search="", number=0):
     query = search.lstrip("@").casefold()
     results = [r for r in _known().values() if any(query in (r[k] or "").casefold() for k in ("uid", "name", "username"))]
     part, nav = directory.page(results, number, ["contacts", "list", search])
-    rows = [[(_label(r), ["contacts", "card", r["uid"]])] for r in part]
+    rows = [[(_label(r), ["contacts", "card", r["uid"], search, number])] for r in part]
     text = f"👥 Все пользователи MAX · {len(results)}"
     if search:
-        text += "\nПоиск по «" + " ".join(search.split()) + "»"
-        nav.append([("Сбросить поиск", "m:contacts")])
-    if not results:
-        text += "\nПользователи не найдены."
-    return directory.screen(uid, text, rows + nav + [[("🔎 Поиск", ["contacts", "search"])], [directory.BACK]])
+        text = f"🔎 Результаты поиска по «{' '.join(search.split())}» · {len(results)}"
+        nav.append([("← Все пользователи", "m:contacts")])
+    elif results:
+        nav.append([("🔎 Поиск", ["contacts", "search"])])
+    if results:
+        text += "\nВыберите человека, чтобы посмотреть или изменить его доступ."
+    elif search:
+        text += "\nПроверьте имя или ID пользователя."
+    else:
+        text += "\nПока никто не писал боту. Попросите человека нажать «Старт» в MAX."
+    return directory.screen(uid, text, rows + nav + ([] if search else [[directory.BACK]]))
 
 
 def _membership(person):
@@ -90,27 +97,36 @@ def _membership(person):
     return joined, removable, other
 
 
-def _card(uid, row, notice=""):
+def _card(uid, row, notice="", search="", number=0):
     person = row["uid"]
     joined, removable, other = _membership(person)
-    when = datetime.fromtimestamp(row["seen"], ops._tz()).strftime("%d.%m.%Y %H:%M") if row["seen"] else "нет даты"
-    text = (f"{notice}👤 {row['name'] or 'Без имени'}\nID MAX {person}\n"
-            + (f"@{row['username'].lstrip('@')}\n" if row["username"] else "")
-            + f"Последнее обращение — {when}\n\nПространства\n")
-    text += "\n".join(f"№{s} · {name}" for s, name in joined.items())[:1400] or "Пока нет"
+    name = row["name"] if row["name"] != person else ""
+    text = f"{notice}👤 {name or 'Без имени'}"
+    if row["username"]:
+        text += f" · @{row['username'].lstrip('@')}"
+    text += f"\nID MAX {person}"
+    if row["seen"]:
+        text += "\nПоследнее обращение — " + datetime.fromtimestamp(row["seen"], ops._tz()).strftime("%d.%m.%Y %H:%M")
     rows = []
     if spaces.global_admin(person):
-        text += "\nГлавный администратор из MAX_ADMINS."
+        text += "\n\nГлавный администратор. Есть доступ ко всем пространствам."
     else:
+        if joined:
+            text += "\n\nЕсть доступ\n" + "\n".join(f"№{s} · {name}" for s, name in joined.items())[:1400]
+        else:
+            text += "\n\nПока нет доступа к пространствам."
         if other:
-            rows.append([("➕ Добавить в пространство", ["contacts", "target", person, None])])
+            label = "Добавить ещё" if joined else "Добавить в пространство"
+            rows.append([(f"➕ {label}", ["contacts", "target", person, None])])
         if removable and other:
-            rows.append([("🔄 Перевести в другое", ["contacts", "source", person, "move"])])
+            rows[0].append(("🔄 Перевести", ["contacts", "source", person, "move"]))
+            text += "\n\n«Добавить ещё» сохранит прежний доступ. «Перевести» заменит одно пространство другим."
         if removable:
             rows.append([("➖ Убрать из пространства", ["contacts", "source", person, "remove"])])
         if len(joined) > len(removable):
-            text += "\nПостоянные роли и администраторов здесь убрать нельзя."
-    return directory.screen(uid, text, rows + [[("← Все пользователи", "m:contacts")]])
+            text += "\nДоступ из настроек бота и права администратора здесь изменить нельзя."
+    back = "← Результаты поиска" if search else "← Все пользователи"
+    return directory.screen(uid, text, rows + [[(back, ["contacts", "list", search, number])]])
 
 
 def menu(adapter, uid, act="list", *args):
@@ -123,17 +139,21 @@ def menu(adapter, uid, act="list", *args):
     if not row:
         return directory.STALE
     if act == "card":
-        return _card(uid, row)
+        return _card(uid, row, "", *params)
     if spaces.global_admin(person):
         return directory.STALE
     joined, removable, other = _membership(person)
     back = ("← К пользователю", ["contacts", "card", person])
     if act == "source":
         mode, *rest = params
-        if len(rest) < 2:
-            return directory.teams(uid, "Откуда убрать участника?", {s: joined[s] for s in removable},
+        if not rest and len(removable) == 1:
+            source = next(iter(removable))
+        elif len(rest) < 2:
+            title = "Из какого пространства перевести" if mode == "move" else "В каком пространстве закрыть доступ"
+            return directory.teams(uid, f"{title}?\n{_label(row)}", {s: joined[s] for s in removable},
                                    ["contacts", act, person, mode], rest[0] if rest else 0, back)
-        source = rest[1]
+        else:
+            source = rest[1]
         if source not in removable:
             return directory.STALE
         if mode == "move":
@@ -143,10 +163,14 @@ def menu(adapter, uid, act="list", *args):
         source, *rest = params
         if source is not None and source not in removable:
             return directory.STALE
-        if len(rest) < 2:
-            return directory.teams(uid, "Куда добавить участника?", other,
+        if not rest and len(other) == 1:
+            target = next(iter(other))
+        elif len(rest) < 2:
+            title = f"Куда перевести из «{joined[source]}»?" if source is not None else "Куда добавить участника?"
+            return directory.teams(uid, f"{title}\n{_label(row)}", other,
                                    ["contacts", act, person, source], rest[0] if rest else 0, back)
-        target = rest[1]
+        else:
+            target = rest[1]
         if target not in other:
             return directory.STALE
     elif act == "apply":
@@ -157,16 +181,20 @@ def menu(adapter, uid, act="list", *args):
         try:
             _change(person, row["name"] or row["username"] or person, source, target)
         except sqlite3.Error:
-            return "Не удалось изменить доступ. Проверьте список пользователей и повторите.", [[back]]
+            return directory.screen(uid, "Не удалось изменить доступ. Проверьте список пользователей и повторите.", [[back]])
         return _card(uid, row, "✅ Доступ изменён.\n\n")
     else:
         return directory.STALE
-    text = f"Изменить доступ участника {_label(row)}?"
+    if source is None:
+        text = f"Добавить участника в «{other[target]}» №{target}?\n{_label(row)}"
+        if joined:
+            text += "\nДоступ к остальным пространствам сохранится."
+    elif target is None:
+        text = f"Убрать участника из «{joined[source]}» №{source}?\n{_label(row)}"
+    else:
+        text = f"Перевести участника?\n{_label(row)}\n\nИз «{joined[source]}» №{source} в «{other[target]}» №{target}."
     if source is not None:
-        text += f"\nУбрать из «{joined[source]}» №{source}"
-    if target is not None:
-        text += f"\nДобавить в «{other[target]}» №{target}"
-    text += "\nЧерновики и медиа останутся на месте."
+        text += f"\nДоступ к «{joined[source]}» закроется. Черновики и файлы останутся там."
     action = ["contacts", "apply", person, source, target, joined.get(source), other.get(target), removable.get(source)]
     return directory.screen(uid, text, [[("✅ Подтвердить", action)], [back]])
 

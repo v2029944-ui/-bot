@@ -43,56 +43,79 @@ def _valid(form):
     return sid in unassigned._teams() and spaces.settings_values(spaces.settings_record(sid)) == form["before"]
 
 
-def _discovery(rows, lines):
+def discovery_settings(uid):
     identity = discovery.bot_id()
-    if not identity:
-        return
     state = discovery.status()
+    back = ("← Обслуживание", "m:service")
+    if not identity:
+        return "Для поиска групп укажите токен Telegram в настройках бота.", [[back]]
     if state == identity:
-        rows.append([("Отключить поиск Telegram", ["groups", "disable", identity])])
+        text = ("Поиск групп Telegram включён.\n\nБот запоминает группы, в которых меняются его права. "
+                "Если отключить поиск, настроенные группы продолжат получать посты.")
+        button = ("Отключить поиск", ["groups", "disable", identity])
     else:
-        if state in ("webhook", "conflict"):
-            lines.append("Поиск Telegram остановлен. Проверьте webhook, токен и другие подключения.")
-        rows.append([("Включить поиск Telegram", ["groups", "enable", identity])])
+        text = {"webhook": "Поиск остановлен. У бота подключён webhook.",
+                "conflict": "Поиск остановлен. Проверьте токен и другие подключения."}.get(state, "Поиск групп Telegram выключен.")
+        text += ("\n\nПри изменении прав бота группы появятся в списке «Группы и каналы». "
+                 "Для публикации их нужно выбрать в пространстве.\n\n"
+                 "Включайте поиск, только если другие приложения не получают обновления этого бота. "
+                 "Бот подтвердит получение и старых событий. Действующий webhook сохранится.")
+        button = ("Включить поиск", ["groups", "confirm", identity])
+    return directory.screen(uid, text, [[button], [back]])
 
 
 def listing(uid, form=None, number=0, notice=""):
     if not _valid(form):
         return directory.STALE
     teams, bound, chats = catalog()
+    if form:
+        # Keep a selection removable if the bot left a chat while the picker was open.
+        for key in form["selected"]:
+            chats.setdefault(tuple(key), ("", "left"))
     items, nav = directory.page(list(chats), number, ["groups", "page", form])
     if form:
-        lines = [f"📢 {form['name']} · выбрано {len(form['selected'])}",
-                 "Отметьте группы. Посты уйдут во все отмеченные после сохранения и одобрения поста."]
+        count = sum(key[0] == "max" for key in form["selected"])
+        changed = {tuple(k) for k in form["selected"]} != set(channels.destinations(form["before"] or []))
+        lines = [f"📢 Куда публиковать посты из «{form['name']}»?\n"
+                 f"Выбрано в MAX — {count}, в Telegram — {len(form['selected']) - count}."]
+        if chats:
+            lines.append("Поставьте или снимите галочки. Одну группу можно выбрать в нескольких пространствах."
+                         if count else "Выберите хотя бы одну группу MAX. Telegram можно пропустить.")
+        if any(chats[k][1] in ("left", "blocked", "member") for k in items):
+            lines.append("⚠️ Проверьте, что бот назначен администратором и может публиковать.")
     else:
-        lines = [f"📢 Группы и каналы · {len(chats)}", "Нажмите «Обновить права» для проверки этой страницы."]
+        lines = [f"📢 Группы и каналы · {len(chats)}"]
+        if chats and teams:
+            lines.append("Чтобы добавить группу или изменить список получателей, выберите пространство.")
     if notice:
         lines.append(notice)
     if not chats:
-        lines.append("Пока пусто. Добавьте бота в группу или укажите ID в настройках пространства.")
+        lines.append("Групп пока нет. Добавьте бота в группу или укажите её ID в настройках пространства.")
     rows: list = []
     for key in items:
         platform, address = key
         title, access = chats[key]
-        targets = ", ".join(f"№{sid} {teams.get(sid, '')}" for sid in bound.get(key, []))
-        label = f"{channels.PLATFORM[platform]} · {title[:50] or address}"
-        description = f"{label} · {address}" if title else label
-        lines.append(f"{description}\n{channels.ACCESS[access]} · {targets[:106] or 'Без пространства'}")
+        platform_name = channels.PLATFORM[platform]
         if form:
             mark = "☑️" if list(key) in form["selected"] else "⬜"
-            rows.append([(f"{mark} {label[:45]}", ["groups", "toggle", form, number, list(key)])])
+            label = f"{title[:26]} · {address}" if title else address
+            warning = " ⚠️" if access in ("left", "blocked", "member") else ""
+            rows.append([(f"{mark} {platform_name} · {label}{warning}", ["groups", "toggle", form, number, list(key)])])
+        else:
+            targets = ", ".join(f"№{sid} {teams.get(sid, '')}" for sid in bound.get(key, []))
+            label = f"{title[:50]} · {address}" if title else address
+            lines.append(f"{platform_name} · {label}\n{channels.ACCESS[access]}\n"
+                         + (f"Пространства — {targets[:106]}" if targets else "Без привязки к пространству"))
     rows.extend(nav)
-    if items:
-        rows.append([("🔄 Обновить права", ["groups", "refresh", form, number, items])])
     if form:
-        rows.append([("Далее · проверить выбор", ["groups", "preview", form])])
+        if count and changed:
+            rows.append([("Проверить выбор", ["groups", "preview", form])])
         rows.append([("Отмена", "m:groups" if form["sid"] is None else f"m:space:{form['sid']}")])
     else:
-        if teams:
-            rows.append([("➕ Выбрать пространство", ["groups", "teams"])])
-        if spaces.only_global_admins():
-            rows.append([("Создать пространство", "m:groups:new")])
-        _discovery(rows, lines)
+        if teams and items:
+            rows.append([("Выбрать пространство", ["groups", "teams"])])
+        if items:
+            rows.append([("🔄 Обновить права", ["groups", "refresh", form, number, items])])
         rows.append([directory.BACK])
     return directory.screen(uid, "\n\n".join(lines), rows)
 
@@ -111,11 +134,12 @@ def preview(uid, form):
     if values == form["before"]:
         return listing(uid, form, notice="Выбор не изменился.")
     chats = catalog()[2]
-    lines = [f"Сохранить группы для «{form['name']}»?", "Посты будут направляться во все группы ниже."]
+    lines = [f"Сохранить группы для «{form['name']}»?", "После одобрения каждый пост получат все эти группы.", ""]
     for key in form["selected"]:
         platform, address = key
         title = chats.get(tuple(key), ("", ""))[0]
-        lines.append(f"{channels.PLATFORM[platform]} · {title[:48]} · {address}")
+        label = f"{title[:48]} · {address}" if title else address
+        lines.append(f"{channels.PLATFORM[platform]} · {label}")
     return directory.screen(uid, "\n".join(lines), [[("✅ Сохранить", ["groups", "apply", form])],
                                                      [("← Изменить выбор", ["groups", "page", form, 0])]])
 
@@ -157,18 +181,14 @@ async def menu(adapter, uid, act="page", *args):
             return directory.teams(uid, "Выберите пространство для настройки групп.", unassigned._teams(),
                                    ["groups", act], args[0] if args else 0, BACK)
         return start(uid, args[1])
-    if act in ("enable", "confirm", "disable"):
+    if act in ("discovery", "enable"):
+        return discovery_settings(uid)
+    if act in ("confirm", "disable"):
         identity = discovery.bot_id()
         if not identity or identity != args[0]:
             return directory.STALE
-        if act == "enable":
-            return directory.screen(uid, "Включить получение событий о правах бота в Telegram?\n"
-                                    "Включайте, только если этот токен не используется другим получателем обновлений. "
-                                    "Бот будет подтверждать очередь Telegram, включая старые события. "
-                                    "Действующий webhook не отключается.",
-                                    [[("Включить", ["groups", "confirm", identity])], [BACK]])
         discovery.configure(identity if act == "confirm" else "")
-        return listing(uid)
+        return discovery_settings(uid)
     if act == "page":
         if not args:
             _, bound, chats = catalog()

@@ -41,10 +41,13 @@ def test_admin_can_pause_individual_rules_and_the_whole_list(tg, monkeypatch):
     editor_rules.add("Сокращать заголовки")
     editor_rules.add("Писать короткие абзацы")
     _, rows = run(core.on_menu(tg, "1", "m:rules"))
+    _, rows = run(core.on_menu(tg, "1", button(rows, "m:rule_info:")))
     disable_rule = button(rows, "m:rule_set:")
+    stale_delete = button(rows, "m:del:")
     assert "администратор" in run(core.on_menu(tg, "7", disable_rule))[0]
     text, rows = run(core.on_menu(tg, "1", disable_rule))
     assert "отключено" in text
+    assert "Список изменился" in run(core.on_menu(tg, "1", stale_delete))[0]
     assert "Сокращать заголовки" not in core.build_system()
     assert "Писать короткие абзацы" in core.build_system()
     assert core.db.execute("SELECT COUNT(*) FROM rules").fetchone()[0] == 2
@@ -65,6 +68,7 @@ def test_admin_can_pause_individual_rules_and_the_whole_list(tg, monkeypatch):
     _, rows = run(core.on_menu(tg, "1", button(rows, "m:rules_set:")))
     assert editor_rules.active() == ["Писать короткие абзацы"]
 
+    _, rows = run(core.on_menu(tg, "1", button(rows, "m:rule_info:")))
     _, rows = run(core.on_menu(tg, "1", button(rows, "m:rule_set:")))
     assert editor_rules.active() == ["Сокращать заголовки", "Писать короткие абзацы"]
     assert "устарела" in run(core.on_menu(tg, "1", disable_rule))[0]

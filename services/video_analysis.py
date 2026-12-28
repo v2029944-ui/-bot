@@ -42,12 +42,12 @@ PROMPT = (
 )
 
 
-def _configured():
+def configured():
     return (openai_direct.configured() or comparison.budget_provider()) and core.env("LLM_VISION", "1") != "0"
 
 
 def available():
-    return _configured() and mode() != "economy"
+    return configured() and mode() != "economy"
 
 
 def _mode_setting() -> tuple[str, int, str]:
@@ -59,7 +59,7 @@ def _mode_setting() -> tuple[str, int, str]:
 def mode() -> str:
     name, _, approved = _mode_setting()
     if name == "auto":
-        if not _configured() or MODELS[_selection()[0]] != approved:
+        if not configured() or MODELS[_selection()[0]] != approved:
             return "manual"
         if approved != openai_direct.ASTRA and not comparison.budget_provider():
             return "manual"
@@ -93,7 +93,7 @@ def _selection() -> tuple[int, int]:
 
 
 def status():
-    if not _configured():
+    if not configured():
         return "Разбор видео недоступен."
     if mode() == "economy":
         return "Разбор видео · Экономный · только кадры"
@@ -105,7 +105,7 @@ def mode_menu(parts, uid):
     pending = dialog_state.PendingMap(core.db, "video_auto_confirm")
     key = ("max", uid)
     saved = pending.pop(key, None)
-    if not _configured():
+    if not configured():
         return UNAVAILABLE, back
     index, revision = _selection()
     version = _revision(revision)
@@ -138,20 +138,28 @@ def mode_menu(parts, uid):
             message = command_context.mutate(MODE_SETTING, lambda: _save_mode(parts[3]))
 
     current, version = mode(), _revision(revision)
-    text = (f"Режим разбора видео для всех пространств · {LABELS[index]}\n\n"
-            "Автоматический — полный разбор каждого нового ролика до создания поста.\n"
+    text = (f"🎬 Разбор видео для всех пространств\nСейчас — {MODES[current].lower()} режим\n"
+            f"Модель полного разбора — {LABELS[index]}\n\n"
+            "Автоматический — платный разбор каждого ролика со звуком.\n"
             "Ручной — сначала кадры, разбор со звуком по кнопке.\n"
-            "Экономный — только кадры, без полного разбора и сводок.")
-    rows = [[(f"{'✅ ' if current == name else ''}{label}", f"m:video_mode_set:{version}:{name}")]
-            for name, label in MODES.items()]
+            "Экономный — только кадры.")
+    saved_mode = _mode_setting()[0]
+    rows = [[(label, f"m:video_mode_set:{version}:{name}")] for name, label in MODES.items()
+            if name != current or current != saved_mode]
+    if len(_model_choices()) > 1:
+        rows.append([("Сменить модель", "m:video_model")])
     return (message + "\n\n" if message else "") + text, rows + back
 
 
+def _model_choices():
+    return ([3] if openai_direct.configured() else []) + ([0, 1, 2] if comparison.budget_provider() else [])
+
+
 def model_menu(parts):
-    back = [[("← Обслуживание", "m:service")]]
-    if not _configured():
+    back = [[("← Разбор видео", "m:video_mode")]]
+    if not configured():
         return UNAVAILABLE, back
-    indices = ([3] if openai_direct.configured() else []) + ([0, 1, 2] if comparison.budget_provider() else [])
+    indices = _model_choices()
     message = ""
     if parts[1] == "video_model_set":
         if len(parts) != 4 or parts[3] not in {str(i) for i in indices}:
@@ -171,9 +179,9 @@ def model_menu(parts):
 
         message = command_context.mutate("video_analysis_model", save) + "\n\n"
     current, revision = _selection()
-    rows = [[(f"{'✅ ' if index == current else ''}{LABELS[index]}", f"m:video_model_set:{_revision(revision)}:{index}")]
-            for index in indices]
-    text = "Модель разбора видео для всех пространств.\n" + status()
+    rows = [[(LABELS[index], f"m:video_model_set:{_revision(revision)}:{index}")]
+            for index in indices if index != current]
+    text = f"Полный разбор видео · {LABELS[current]}\nВыбор модели действует во всех пространствах."
     if mode() == "auto":
         text += "\nПри смене модели включится ручной режим. Авторазбор нужно будет подтвердить заново."
     return message + text, rows + back
@@ -279,7 +287,7 @@ async def prepare(items: list[dict], source_key: str | None) -> tuple[str, str]:
 
 
 async def on_action(adapter, uid, action, draft):
-    if adapter.name != "max" or not _configured():
+    if adapter.name != "max" or not configured():
         return False, UNAVAILABLE
     if mode() == "economy":
         return False, "В экономном режиме используются только кадры. Полный разбор отключён."

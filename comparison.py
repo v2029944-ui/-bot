@@ -269,9 +269,11 @@ def view():
     else:
         if openai_direct.configured():
             text += f"Сейчас используется {legacy}.\n"
-        text += (("\n".join(models) if models else f"По умолчанию: {default_model()}") +
-                 f"\n\nОдин материал — {len(models) or 1} запрос(а) генерации. "
-                 "При выборе нескольких моделей бот подготовит отдельный вариант поста от каждой.")
+        text += "\n".join(models) if models else f"По умолчанию — {default_model()}"
+        if len(models) > 1:
+            text += f"\n\nНа каждый материал уйдёт {len(models)} запроса. Каждая модель подготовит свой вариант поста."
+        else:
+            text += "\n\nОдин запрос на пост. Можно выбрать до четырёх моделей для сравнения."
         rows += [[("☑ Выбрать модели", "m:compare_pick")], [("⭐ Рекомендованная пара", "m:compare_refresh")]]
     if not profile and budget_provider():
         if luna_reasoning() == "low":
@@ -301,11 +303,13 @@ def picker_view(state, notice=""):
     selected, names, token, revision = state["selected"], state["names"], state["token"], state["revision"]
     page = min(max(0, state["page"]), (len(names) - 1) // PAGE_SIZE)
     state["page"] = page
-    text = ("☑ Выбор моделей\nВыберите от 1 до 4 моделей.\n" +
-            ("\n".join(selected) if selected else "Пока ничего не выбрано.") +
-            f"\n\nВыбрано: {len(selected)}. Каждый материал — столько же запросов генерации.\n"
-            "Изменения вступят в силу после «Сохранить».\n"
-            f"Страница {page + 1} из {(len(names) - 1) // PAGE_SIZE + 1}.")
+    text = f"☑ Модели для постов · выбрано {len(selected)} из 4"
+    if selected:
+        text += "\n" + "\n".join(selected) + "\n\nКаждая модель делает отдельный запрос на пост. Подтвердите выбор кнопкой «Сохранить»."
+    else:
+        text += "\nОтметьте хотя бы одну модель."
+    if len(names) > PAGE_SIZE:
+        text += f"\nСтраница {page + 1} из {(len(names) - 1) // PAGE_SIZE + 1}."
     rows = []
     for index in range(page * PAGE_SIZE, min((page + 1) * PAGE_SIZE, len(names))):
         name = names[index]
@@ -318,7 +322,8 @@ def picker_view(state, notice=""):
         nav.append(("Далее →", f"m:models_page:{token}:{revision}:{page + 1}"))
     if nav:
         rows.append(nav)
-    rows.append([("✅ Сохранить", f"m:models_save:{token}:{revision}"), ("Отмена", "m:compare")])
+    actions = [("✅ Сохранить", f"m:models_save:{token}:{revision}")] if selected else []
+    rows.append([*actions, ("Отмена", "m:compare")])
     return (notice + "\n\n" if notice else "") + text, rows
 
 

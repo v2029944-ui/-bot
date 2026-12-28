@@ -37,9 +37,12 @@ def test_global_video_model_picker_updates_all_spaces(runtime, aitunnel):
     root, _ = runtime
     workspace = spaces.get(create(root)["id"])
     _, rows = run(core.on_menu(root, "1", "m:service"))
+    assert "m:video_mode" in controls(rows) and "m:video_model" not in controls(rows)
+    _, rows = run(core.on_menu(root, "1", "m:video_mode"))
     assert "m:video_model" in controls(rows)
-    _, rows = run(core.on_menu(root, "1", "m:video_model"))
-    assert controls(rows) == {f"m:video_model_set:0:{index}" for index in range(3)} | {"m:service"}
+    current, rows = run(core.on_menu(root, "1", "m:video_model"))
+    assert "Gemini 2.5" in current
+    assert controls(rows) == {f"m:video_model_set:0:{index}" for index in (1, 2)} | {"m:video_mode"}
     text, rows = run(core.on_menu(root, "1", "m:video_model_set:0:2"))
     assert "Выбрана Gemini 3.5 Flash-Lite" in text
     assert "m:video_model_set:1:1" in controls(rows)

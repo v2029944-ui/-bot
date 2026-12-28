@@ -27,7 +27,11 @@ from services import openai_direct, video_analysis
 
 
 def pick(adapter, option, uid="5"):
-    _, rows = run(core.on_menu(adapter, uid, "m:video_mode"))
+    text, rows = run(core.on_menu(adapter, uid, "m:video_mode"))
+    if option == video_analysis.mode():
+        assert not any(p.endswith(":" + option) for row in rows for _, p in row)
+        assert video_analysis.MODES[option].lower() in text
+        return text, rows
     action = next(p for row in rows for _, p in row if p.endswith(":" + option))
     text, rows = run(core.on_menu(adapter, uid, action))
     if option == "auto" and video_analysis.mode() != "auto":
@@ -223,16 +227,17 @@ def test_global_modes_live_max_navigation(runtime, dual, monkeypatch):
                 "message": {"body": {"mid": "m1"}} if api.n else None})
             assert api.n == 1 and not dual
 
-        for label in ("", "Режим разбора видео", "Автоматический", "Отмена", "Автоматический", "Включить"):
+        for label in ("", "Разбор видео", "Автоматический", "Отмена", "Автоматический", "Включить"):
             await click(label)
         assert video_analysis.mode() == "auto"
         await click("Экономный")
         assert video_analysis.mode() == "economy"
         await click("Ручной")
         assert video_analysis.mode() == "manual"
+        await click("Сменить модель")
+        assert "Astra" in api.messages["m1"]["text"] and "Astra" not in str(buttons(api.messages["m1"]))
+        await click("Разбор видео")
         await click("Обслуживание")
-        await click("Модель разбора видео")
-        assert "Astra" in str(buttons(api.messages["m1"]))
 
     run(scenario())
 

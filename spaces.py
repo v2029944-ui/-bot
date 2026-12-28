@@ -744,7 +744,7 @@ def payload(button):
 
 FIELDS = ("name", "owner", "max_channel", "tg_channel")
 FIELD_LABELS = {"name": "Название", "owner": "Владелец MAX",
-                "max_channel": "Группа MAX", "tg_channel": "Группа Telegram"}
+                "max_channel": "ID групп MAX", "tg_channel": "Адреса Telegram"}
 FIELD_PROMPTS = {
     "name": "Пришлите новое название одной строкой (до 80 знаков).",
     "owner": "Пришлите ID нового владельца в MAX.",
@@ -759,16 +759,15 @@ INPUT_HELP = ("Отправьте строки:\nНазвание простра
 def input_help():
     if not only_global_admins():
         return INPUT_HELP
-    return ("Пришлите одним сообщением, каждую строку отдельно\n"
-            "1. Название пространства\n2. ID групп MAX\n3. ID или @имена групп Telegram\n\n"
-            "Например\nМастерская\n-101, -102\n@workshop_news\n\n"
-            "Без Telegram пропустите третью строку или поставьте «-». "
-            "До 8 групп на платформу через запятую. Посты отправляются во все указанные группы.")
+    return ("Новое пространство\n\nДля ручной настройки пришлите одним сообщением\n"
+            "1. Название пространства\n2. ID групп MAX через запятую\n3. ID или @имена Telegram, если нужны\n\n"
+            "Пример сообщения\nМастерская\n-101,-102\n@workshop_news\n\n"
+            "Можно указать до 8 групп на каждой платформе. Одобренный пост получат все выбранные группы.")
 
 
 def _workspace_details(name, owner, maximum, telegram):
     ownership = "" if only_global_admins() or not owner else f"Владелец MAX: {owner}\n"
-    return f"{name}\n{ownership}Группы MAX: {maximum}\nГруппы Telegram: {telegram or 'не подключена'}"
+    return f"{name}\n{ownership}Группы MAX — {maximum}\nTelegram — {telegram or 'не подключён'}"
 
 
 def configured_root(db):
@@ -928,14 +927,15 @@ def settings_card(sid):
     row = settings_record(sid)
     if not row:
         return "Пространство не найдено.", None
-    buttons = [[("✏️ Изменить настройки", f"m:space_fields:{sid}")]]
+    buttons = [[("✏️ Название и адреса", f"m:space_fields:{sid}")]]
     if (sid and row["state"] == "ready") or (not sid and not management_only()):
         buttons.append([("📢 Выбрать группы и каналы", f"m:groups:{sid}")])
         buttons.append([("👥 Люди", f"w:{sid}:m:people"), ("⚙️ Настройки постов", f"w:{sid}:m:post_settings")])
     if sid:
         buttons.append([("🗑 Удалить пространство", f"m:space_delete:{sid}")])
     buttons.append([("← Команды и люди", "m:spaces")])
-    return "Пространство: " + _workspace_details(*settings_values(row)), buttons
+    name, owner, maximum, telegram = settings_values(row)
+    return "Пространство: " + _workspace_details(f"{name} (№{sid})", owner, maximum, telegram), buttons
 
 
 async def check_telegram_channel(sid: int, channel: str | None):
@@ -1211,8 +1211,7 @@ async def settings_menu(adapter, uid, payload, parts):
     if parts[1] == "space_fields":
         rows = [[(label, f"m:space_edit:{sid}:{field}")] for field, label in FIELD_LABELS.items()
                 if field != "owner" or not only_global_admins()]
-        rows.append([("📢 Выбрать группы из списка", f"m:groups:{sid}")])
-        return f"Что изменить в «{row['name']}»?", rows + [[("← К пространству", f"m:space:{sid}")]]
+        return f"Что изменить в «{row['name']}»?\nАдреса групп здесь вводятся вручную.", rows + [[("← К пространству", f"m:space:{sid}")]]
     field = parts[3] if len(parts) == 4 else None
     if field is not None and (field not in FIELDS or field == "owner" and only_global_admins()):
         return "Настройка не найдена.", None
@@ -1226,7 +1225,6 @@ async def settings_menu(adapter, uid, payload, parts):
     if field in ("max_channel", "tg_channel"):
         example = "+ -102" if field == "max_channel" else "+ @group_name"
         prompt += f"\nЧтобы добавить одну группу к прежним, поставьте плюс перед новым адресом, например «{example}»."
-        buttons.append([("📢 Выбрать группы из списка", f"m:groups:{sid}")])
     return text + "\n\n" + prompt, buttons
 
 
@@ -1352,8 +1350,10 @@ def view(page=0, archived=False):
     if archived:
         buttons.append([("← Команды и люди", "m:spaces")])
     else:
+        from services import unassigned
         buttons.append([("📢 Группы и каналы", "m:groups"), ("👥 Все пользователи", "m:contacts")])
-        buttons.append([("👤 Без пространства", "m:unassigned")])
+        if waiting := len(unassigned._contacts()):
+            buttons.append([(f"👤 Без пространства · {waiting}", "m:unassigned")])
         buttons.append([("➕ Создать пространство", "m:space_add")])
         if root().db.execute("SELECT 1 FROM archived_workspaces LIMIT 1").fetchone():
             buttons.append([("🗃 Архив пространств", "m:spaces_archive")])
@@ -1366,11 +1366,12 @@ def workspace_rows(rows):
         label = row["name"][:40]
         if row["state"] != "ready":
             label += " · требует настройки"
-        buttons.append([(f"⚙ {label}", f"m:space:{row['id']}")])
+        buttons.append([(f"{label} · №{row['id']}", f"m:space:{row['id']}")])
     if not management_only():
         primary = settings_record(0)
-        buttons.append([(f"⚙ {primary['name'][:40]}", "m:space:0")])
-    return ["Команды и люди" if buttons else "Команды ещё не созданы."], buttons
+        buttons.append([(f"🏠 {primary['name'][:40]}", "m:space:0")])
+    hint = "Выберите пространство, чтобы настроить группы, участников и посты." if buttons else "Создайте первое пространство для публикаций."
+    return ["Команды и люди", hint], buttons
 
 
 def create_record(parts):
