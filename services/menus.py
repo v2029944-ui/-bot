@@ -23,7 +23,7 @@ MANAGEMENT_ACTIONS = {
     "spaces", "space_add", "space", "space_fields", "space_edit", "space_save", "space_check", "directory", "contacts", "groups",
     "spaces_archive", "space_delete", "space_delete_archived", "space_restore", "space_apply", "unassigned", *SERVICE_ACTIONS,
 }
-COMMON_RULE_ACTIONS = {"common_rules", "common_rules_set", "common_rule_set", "common_add", "common_del",
+COMMON_RULE_ACTIONS = {"common_rules", "common_rules_set", "common_rule_set", "common_rule_info", "common_add", "common_del",
                        "common_prompt", "common_prompt_edit", "common_prompt_set"}
 _PEOPLE_CONFIRM_ACTIONS = {"proleok", "pdelok"}
 PENDING_PAGE_SIZE = 8
@@ -156,7 +156,7 @@ def _rule_page(table, total, requested):
     for index, row in enumerate(cursor):
         number = total - index
         cost = len(f"{number}. ⏸ {row['text']}\n".encode("utf-16-le")) // 2
-        if items and (len(items) >= 40 or size + cost > 3400):
+        if items and (len(items) >= 10 or size + cost > 3400):
             if page >= requested:
                 return page, items[::-1], True
             page += 1
@@ -177,25 +177,19 @@ def rules_view(page=0, *, common=False) -> tuple[str, list]:
     status = "применяются" if enabled else "отключены"
     title = "Общие правила для всех пространств" if common else "Правила стиля пространства"
     text = f"📝 {title} · {status}\n\n{body}"
-    if enabled:
-        text += "\n\nВ генерации участвуют до 30 последних включённых правил в пределах 12 000 знаков."
+    if enabled and numbered:
+        text += "\n\nБот учитывает до 30 последних включённых правил, всего до 12 000 знаков."
     if total > len(numbered):
         text += f"\n\nСтраница {page + 1}. Показаны {len(numbered)} из {total}."
     if numbered:
-        text += "\n\n⏸ — отключить правило · ▶️ — включить · 🗑 — удалить."
-    dels = [(f"🗑 {n}", f"{prefix}del:{row['id']}" + (f":{page}" if page else "")) for n, row in numbered]
-    buttons = [dels[i:i + 4] for i in range(0, len(dels), 4)]
-    switches = []
-    for n, row in numbered:
-        rule_id = row["id"]
-        label = "⏸" if row["enabled"] else "▶️"
-        switches.append((f"{label} {n}", f"{prefix}rule_set:{rule_id}:{int(not row['enabled'])}:{row['revision']}:{page}"))
-    buttons.extend(switches[i:i + 4] for i in range(0, len(switches), 4))
+        text += "\n\nНажмите номер, чтобы включить, отключить или удалить правило. ⏸ означает, что правило отключено."
+    choices = [(f"№ {n}", f"{prefix}rule_info:{row['id']}:{row['revision']}:{page}") for n, row in numbered]
+    buttons = [choices[i:i + 5] for i in range(0, len(choices), 5)]
     nav = []
     if page:
-        nav.append(("Новые →", f"{prefix}rules:{page - 1}"))
+        nav.append(("← Более новые", f"{prefix}rules:{page - 1}"))
     if older:
-        nav.append(("← Более ранние", f"{prefix}rules:{page + 1}"))
+        nav.append(("Более ранние →", f"{prefix}rules:{page + 1}"))
     if nav:
         buttons.append(nav)
     scope = "общие правила" if common else "правила пространства"
@@ -205,6 +199,24 @@ def rules_view(page=0, *, common=False) -> tuple[str, list]:
     if common:
         buttons.insert(0, [("📝 Промпт ЮМА", "m:common_prompt")])
     return text, buttons
+
+
+def _rule_info(args, common):
+    if not _valid_numbers(args, 3):
+        return "Правило не найдено.", None
+    rule_id, revision, page = map(int, args)
+    prefix = "m:common_" if common else "m:"
+    row = core.db.execute(f"SELECT text,enabled FROM {editor_rules.table(common)} WHERE id=? AND revision=?",
+                          (rule_id, revision)).fetchone()
+    if not row:
+        text, rows = rules_view(page, common=common)
+        return "Список изменился. Выберите правило заново.\n\n" + text, rows
+    title = "Общее правило" if common else "Правило пространства"
+    label = "⏸ Отключить" if row["enabled"] else "▶️ Включить"
+    toggle = f"{prefix}rule_set:{rule_id}:{int(not row['enabled'])}:{revision}:{page}"
+    return (f"{title} · {'включено' if row['enabled'] else 'отключено'}\n\n{row['text']}",
+            [[(label, toggle), ("🗑 Удалить", f"{prefix}del:{rule_id}:{page}:{revision}")],
+             [("← К правилам", f"{prefix}rules:{page}")]])
 
 
 def common_prompt_view():
@@ -275,7 +287,7 @@ async def on_menu(adapter: core.Adapter, user_id, payload: str) -> tuple[str, li
 
     if act in core.PEOPLE_ACTS:
         return await _people_action(adapter, uid, act, parts, payload)
-    if common or act in ("post_settings", "rules", "rules_set", "rule_set", "del", "add"):
+    if common or act in ("post_settings", "rules", "rules_set", "rule_set", "rule_info", "del", "add"):
         return _rules_menu(adapter, uid, act.removeprefix("common_"), parts, common)
     if models:
         return await _model_menu(adapter, uid, parts, payload)
@@ -354,21 +366,26 @@ def _rules_menu(adapter, uid, act, parts, common):
     if not core.is_admin(adapter, uid):
         return "⛔ Настройки меняет только администратор.", None
     if act == "post_settings":
-        return "Настройки постов", [[("📝 Правила стиля", "m:rules")],
+        return "Настройки постов\nЗдесь меняются стиль текста и ссылка для этого пространства.", [[("📝 Правила стиля", "m:rules")],
                                     [("🔗 Ссылка в постах", "m:footer")]]
     if act == "rules":
         return rules_view(_menu_page(parts[2:]), common=common)
+    if act == "rule_info":
+        return _rule_info(parts[2:], common)
     if act in ("rules_set", "rule_set"):
         return _set_rule(act, parts, common)
-    if act == "del" and _valid_numbers(parts[2:3], 1):
+    if act == "del" and 3 <= len(parts) <= 5 and _valid_numbers(parts[2:], len(parts) - 2):
         table = editor_rules.table(common)
 
         def remove():
-            core.db.execute(f"DELETE FROM {table} WHERE id=?", (int(parts[2]),))
-            return "removed"
+            clause, args = (" AND revision=?", (int(parts[4]),)) if len(parts) == 5 else ("", ())
+            count = core.db.execute(f"DELETE FROM {table} WHERE id=?{clause}", (int(parts[2]), *args)).rowcount
+            return "removed" if count else "stale"
 
-        command_context.mutate("rule_delete_button", remove)
-        return rules_view(_menu_page(parts[3:]), common=common)
+        result = command_context.mutate("rule_delete_button", remove)
+        text, rows = rules_view(_menu_page(parts[3:4]), common=common)
+        notice = "Правило удалено." if result == "removed" else "Список изменился. Выберите правило заново."
+        return notice + "\n\n" + text, rows
     if act == "add":
         core.WAITING_RULE.add((adapter.name, uid), "common" if common else True)
         prompt = "Напишите общее правило для всех пространств." if common else "Напишите текст нового правила одним сообщением."
@@ -404,7 +421,8 @@ async def _navigation_menu(adapter, uid, act, parts, payload):
             spaces.select_for_user(uid, 0)
             spaces.WAITING_CREATE.add(uid)
             rows = input_rows(adapter, uid)
-            if spaces.only_global_admins():
+            from services import groups
+            if spaces.only_global_admins() and any(key[0] == "max" for key in groups.catalog()[2]):
                 rows.append([("📢 Выбрать группы из списка", "m:groups:new")])
             return spaces.input_help(), rows
         return spaces.view(_menu_page(parts[2:]))
@@ -432,10 +450,14 @@ def _service_menu(adapter, uid, parts):
             return core.SUBMISSION_HELP, None
         rows = [[("📊 Статус", "m:status"), ("📥 Очередь материалов", "m:inbox")]]
         if core.is_global_admin(adapter, uid):
-            rows += [[("🤖 Модели генерации", "m:compare"), ("🎬 Модель разбора видео", "m:video_model")],
-                     [("🎛 Режим разбора видео", "m:video_mode")],
-                     [("Проверить каналы", "m:channels")],
-                     [("🔄 Обновить", "m:upd")]]
+            from services import telegram_discovery
+            models = [("🤖 Модели генерации", "m:compare")]
+            if video_analysis.configured():
+                models.append(("🎬 Разбор видео", "m:video_mode"))
+            channels = [("Проверить каналы", "m:channels")]
+            if telegram_discovery.bot_id():
+                channels.append(("Поиск групп Telegram", "m:groups:discovery"))
+            rows += [models, channels, [("🔄 Обновить", "m:upd")]]
             return "Обслуживание\n\n" + video_analysis.status(), rows
         return "Обслуживание", rows
     if adapter.name != "max" or not core.is_global_admin(adapter, uid):
@@ -675,7 +697,12 @@ def _global_pending_view(uid, page):
 
 
 def _render_pending(entries, total, page, action, title):
-    lines = [f"📋 {title}: {total}. Страница {page + 1}."]
+    heading = f"📋 {title}: {total}."
+    if total > PENDING_PAGE_SIZE:
+        heading += f" Страница {page + 1}."
+    elif not total:
+        heading += "\nНовых постов для проверки пока нет."
+    lines = [heading]
     rows = []
     for sid, workspace_name, row in entries:
         d = dict(row)
@@ -690,7 +717,7 @@ def _render_pending(entries, total, page, action, title):
         partial = " · публикация не завершена" if d["published_to"] else ""
         lines.append(f"\n№{d['id']} · {scope}{name} · {date}{partial}\n{snippet}")
         rows.append([(f"📨 Открыть {label}", f"{prefix}d:show:{d['id']}:{d['attempts']}")])
-        if d["published_to"] or d.get("publish_errors") != "{}":
+        if d["published_to"] or d.get("publish_errors") not in (None, "", "{}"):
             rows.append([(f"📊 Публикация {label}", f"{prefix}d:pubstatus:{d['id']}:{d['attempts']}")])
     nav = []
     if page:

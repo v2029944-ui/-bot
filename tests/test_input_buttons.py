@@ -106,9 +106,13 @@ def test_older_rules_can_be_viewed_and_deleted_using_buttons(mx):
     core.db.commit()
     text, rows = run(core.on_menu(mx, "5", "m:rules"))
     assert "/rule_del" not in text
-    older = next(p for row in rows for _, p in row if p == "m:rules:1")
-    text, rows = run(core.on_menu(mx, "5", older))
+    for page in range(1, 5):
+        older = next(p for row in rows for _, p in row if p == f"m:rules:{page}")
+        text, rows = run(core.on_menu(mx, "5", older))
     assert "1. Правило 0" in text
+    details = next(p for row in rows for _, p in row if p.startswith("m:rule_info:"))
+    text, rows = run(core.on_menu(mx, "5", details))
+    assert "Правило 0" in text
     deletion = next(p for row in rows for _, p in row if p.startswith("m:del:"))
     text, _ = run(core.on_menu(mx, "5", deletion))
     assert "Правило 0\n" not in text

@@ -18,6 +18,7 @@ import editor_rules
 import max_
 import max_actions
 import max_queue
+from services.menus import _rule_info
 
 
 def test_poll_position_survives_restart_per_token(adapter, monkeypatch):
@@ -241,8 +242,14 @@ def test_long_rules_and_buttons_share_complete_pages(common):
         buttons = [b for row in rows for b in row]
         visible = {i for i, value in rules.items() if value in text}
         assert visible and not visible & seen
-        assert {int(t.split()[-1]) for t, p in buttons if p.startswith(prefix + "del:")} == visible
-        assert {int(t.split()[-1]) for t, p in buttons if p.startswith(prefix + "rule_set:")} == visible
+        cards = [(int(t.split()[-1]), p) for t, p in buttons if p.startswith(prefix + "rule_info:")]
+        assert {number for number, _ in cards} == visible
+        for number, payload in cards:
+            rule_text, actions = _rule_info(payload.split(":")[2:], common)
+            rule_id = payload.split(":")[2]
+            assert rules[number] in rule_text
+            assert f"{prefix}del:{rule_id}:{page}:" in str(actions)
+            assert f"{prefix}rule_set:{rule_id}:" in str(actions)
         assert any(p == f"{prefix}rules:{page + 1}" for t, p in buttons) == (page < 2)
         seen.update(visible)
     assert seen == set(rules)

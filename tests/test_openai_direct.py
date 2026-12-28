@@ -168,8 +168,8 @@ def test_video_can_still_use_gemini_with_separate_key(mx, dual, mp4, llm):
     did = run(core.submit(mx, "9", "Мастер", "Описание работы", mp4, kind="video"))
     old = run_button(mx, did, 1)
     assert "AITunnel получит сводку" in mx.sent("menu")[-1][2]
-    _, rows = run(core.on_menu(mx, "5", "m:video_model"))
-    assert "Astra" in str(rows)
+    text, rows = run(core.on_menu(mx, "5", "m:video_model"))
+    assert "Astra" in text and "Astra" not in str(rows)
     gemini = next(payload for row in rows for label, payload in row if "Gemini 3.1" in label)
     run(core.on_menu(mx, "5", gemini))
     assert "устарела" in run(core.on_action(mx, "5", old, did, 1))[1]

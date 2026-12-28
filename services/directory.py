@@ -48,7 +48,7 @@ def teams(uid, title, items, action, number, back):
 def prompt(adapter, uid, kind):
     spaces.select_for_user(uid, 0)
     spaces.settings_state()[("max", str(uid))] = {"waiting": True, "directory_input": kind}
-    text = "Введите имя, @имя или ID MAX." if kind == "search" else "Введите название нового пространства."
+    text = "Пришлите имя, @имя или ID пользователя MAX." if kind == "search" else "Пришлите название пространства одной строкой, до 80 знаков."
     return text, core.input_rows(adapter, uid)
 
 
@@ -80,6 +80,8 @@ def resolve(adapter, uid, payload, parts):
         return ["contacts"]
     if parts == ["m", "groups"]:
         return ["groups"]
+    if parts == ["m", "groups", "discovery"]:
+        return ["groups", "discovery"]
     if parts == ["m", "groups", "new"] and spaces.only_global_admins():
         return ["groups", "new"]
     if len(parts) == 3 and parts[1] == "groups" and unassigned._number(parts[2]):

@@ -7,6 +7,7 @@ import post_footer
 
 
 def test_admin_can_configure_enable_and_disable_link(mx):
+    assert "m:footer_set:" not in str(post_footer.view()[1])
     mx.admins = ["5"]
     assert "администратору" in run(core.on_menu(mx, "9", "m:footer"))[0] or "нет прав" in run(core.on_menu(mx, "9", "m:footer"))[0]
     run(core.on_menu(mx, "5", "m:footer_text"))

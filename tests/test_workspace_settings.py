@@ -399,8 +399,10 @@ def preview(ad, sid, text, uid="1"):
     return spaces.settings_state()[("max", uid)]["payload"]
 
 
-def test_management_panel_has_global_tools_and_separates_workspace_actions(runtime):
+def test_management_panel_has_global_tools_and_separates_workspace_actions(runtime, monkeypatch):
     ad, _ = runtime
+    monkeypatch.setenv("LLM_VISION", "0")
+    monkeypatch.delenv("TG_TOKEN", raising=False)
     child = create(ad)
     text, rows = run(core.on_menu(ad, "1", "m:admin"))
     assert text == "Управление ботом"
@@ -409,7 +411,7 @@ def test_management_panel_has_global_tools_and_separates_workspace_actions(runti
     }
     _, service = run(core.on_menu(ad, "1", "m:service"))
     assert {payload for line in service for _, payload in line} == {
-        "m:status", "m:inbox", "m:compare", "m:video_model", "m:video_mode", "m:channels", "m:upd",
+        "m:status", "m:inbox", "m:compare", "m:channels", "m:upd",
     }
     _, card = run(core.on_menu(ad, "1", f"m:space:{child['id']}"))
     assert {f"w:{child['id']}:m:{act}" for act in ("people", "post_settings")} <= {

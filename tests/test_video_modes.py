@@ -27,7 +27,11 @@ from services import openai_direct, video_analysis
 
 
 def pick(adapter, option, uid="5"):
-    _, rows = run(core.on_menu(adapter, uid, "m:video_mode"))
+    text, rows = run(core.on_menu(adapter, uid, "m:video_mode"))
+    if option == video_analysis.mode():
+        assert not any(p.endswith(":" + option) for row in rows for _, p in row)
+        assert video_analysis.MODES[option].lower() in text
+        return text, rows
     action = next(p for row in rows for _, p in row if p.endswith(":" + option))
     text, rows = run(core.on_menu(adapter, uid, action))
     if option == "auto" and video_analysis.mode() != "auto":
@@ -223,16 +227,17 @@ def test_global_modes_live_max_navigation(runtime, dual, monkeypatch):
                 "message": {"body": {"mid": "m1"}} if api.n else None})
             assert api.n == 1 and not dual
 
-        for label in ("", "Режим разбора видео", "Автоматический", "Отмена", "Автоматический", "Включить"):
+        for label in ("", "Разбор видео", "Автоматический", "Отмена", "Автоматический", "Включить"):
             await click(label)
         assert video_analysis.mode() == "auto"
         await click("Экономный")
         assert video_analysis.mode() == "economy"
         await click("Ручной")
         assert video_analysis.mode() == "manual"
+        await click("Сменить модель")
+        assert "Astra" in api.messages["m1"]["text"] and "Astra" not in str(buttons(api.messages["m1"]))
+        await click("Разбор видео")
         await click("Обслуживание")
-        await click("Модель разбора видео")
-        assert "Astra" in str(buttons(api.messages["m1"]))
 
     run(scenario())
 
@@ -297,6 +302,24 @@ def test_retry_after_download_failure_keeps_admission_without_new_video_charge(a
     assert run(worker.process_once(start + 31)) and inbox(key)["state"] == "done"
     assert len(adapter.approvals) == 1 and not dual and len(llm.calls) == 1
     assert not max_queue.cache_dir(key).exists()
+
+
+def test_switch_from_unavailable_gemini_to_only_remaining_astra(mx, dual, monkeypatch):
+    _, rows = run(core.on_menu(mx, "5", "m:video_model"))
+    gemini = next(p for row in rows for label, p in row if "Gemini 3.1" in label)
+    run(core.on_menu(mx, "5", gemini))
+    pick(mx, "auto")
+    monkeypatch.setenv("LLM_BASE_URL", "https://example.invalid/v1")
+    text, rows = run(core.on_menu(mx, "5", "m:video_mode"))
+    assert "m:video_model" in {p for row in rows for _, p in row}
+    assert "недоступна" in text and video_analysis.mode() == "manual"
+    _, rows = run(core.on_menu(mx, "5", "m:video_model"))
+    astra = next(p for row in rows for label, p in row if "Astra" in label)
+    run(core.on_menu(mx, "5", astra))
+    text, rows = run(core.on_menu(mx, "5", "m:video_mode"))
+    assert "Astra" in text and "недоступна" not in text
+    assert "m:video_model" not in {p for row in rows for _, p in row}
+    assert video_analysis.mode() == "manual" and not dual
 
 
 def test_removing_key_or_disabling_vision_stops_auto(mx, dual, mp4, llm, monkeypatch):

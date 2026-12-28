@@ -201,9 +201,10 @@ def menu_for(adapter: core.Adapter, uid) -> list:
 
 def workspace_menu(adapter, uid):
     rows = [list(r) for r in core.MENU]
-    rows.append([("📋 На проверке", "m:pending")])
     if spaces.INSTALLED and adapter.name == "max" and spaces.global_admin(uid):
-        rows.append([(REVIEW_ALL_BUTTON, "w:0:m:pending:all:0")])
+        rows.append([("📋 Посты команды", "m:pending"), ("📋 Все на проверке", "w:0:m:pending:all:0")])
+    else:
+        rows.append([("📋 На проверке", "m:pending")])
     if spaces.INSTALLED and spaces.active_id() and spaces.global_admin(uid):
         rows.append([("🏠 Главное управление", "w:0:m:admin")])
     if spaces.INSTALLED and not spaces.active_id() and core.is_global_admin(adapter, uid):
@@ -222,7 +223,8 @@ def people_view(adapter: core.Adapter, page: int = 0) -> tuple[str, list]:
     people = [_normalized_person(adapter, r) for r in core.db.execute("SELECT * FROM people WHERE platform=? ORDER BY created,uid LIMIT 12 OFFSET ?", (adapter.name, page * 12))]
     base_apr, base_emp = core._base(adapter)
     base_adm = core._base_admins(adapter)
-    lines = [f"👥 Люди · страница {page + 1} из {max(1, (total + 11) // 12)}", "👑 Администраторы / 👤 Участники"]
+    title = "👥 Люди" + (f" · страница {page + 1} из {(total + 11) // 12}" if total > 12 else "")
+    lines = [title, "👑 Администраторы · 👤 Участники"]
     if page == 0:
         initial = list(dict.fromkeys([*base_adm, *base_apr, *base_emp]))
         placeholders = ",".join("?" for _ in initial)
@@ -234,13 +236,16 @@ def people_view(adapter: core.Adapter, page: int = 0) -> tuple[str, list]:
                 lines.append(f"{icon} Без имени (id {uid}) — из настроек")
     for p in people:
         lines.append(f"{core.ROLE_ICON.get(p['role'], '👤')} {(p['name'] or 'Без имени')[:60]} (id {p['uid']})")
-    if _global_roles_only(adapter):
-        suffix = "\n\nАдминистраторы задаются в MAX_ADMINS. В этом разделе можно добавлять и убирать участников."
-    else:
-        suffix = "\n\nНажмите ⚙, чтобы сменить роль или убрать человека. Защищённый владелец меняется в настройках пространства, главные администраторы — в .env."
+    global_only = _global_roles_only(adapter)
+    protected = global_only or (spaces.INSTALLED and not spaces.active_id() and spaces.configured_root(spaces.root().db))
+    editable = [p for p in people if not protected or p["uid"] not in base_adm]
+    suffix = ""
+    if editable:
+        suffix = ("\n\nВыберите участника, чтобы убрать его из этого пространства." if global_only else
+                  "\n\nВыберите человека, чтобы изменить роль или убрать его из пространства.")
     # Reserve the footer and budget UTF-16 consistently with the rest of the UI.
     body = "\n".join(lines).encode("utf-16-le")[:6000].decode("utf-16-le", errors="ignore")
-    btns = [(f"⚙ {(p['name'] or p['uid'])[:18]}", f"m:pset:{p['uid']}") for p in people]
+    btns = [(f"⚙ {(p['name'] or p['uid'])[:18]}", f"m:pset:{p['uid']}") for p in editable]
     rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
     nav = []
     if page:
@@ -345,11 +350,11 @@ def _person_settings(adapter, uid, global_only):
         return core.people_view(adapter)
     who = p["name"] or p["uid"]
     rows = [[("🗑 Убрать", f"m:pdel:{p['uid']}"), ("← Назад", "m:people")]]
-    title = f"{who} (id {p['uid']}) — сейчас: {core.ROLE_NAME[p['role']]}."
+    title = f"{who} · ID MAX {p['uid']}\nРоль — {core.ROLE_NAME[p['role']]}."
     if not global_only:
-        rows.insert(0, [((("✓ " if p["role"] == r else "") + f"{core.ROLE_ICON[r]} {core.ROLE_NAME[r].capitalize()}"),
-                         f"m:prole:{r}:{p['uid']}") for r in ("member", "adm")])
-        title += "\nВыберите новую роль:"
+        role = "member" if p["role"] == "adm" else "adm"
+        label = "Сделать участником" if role == "member" else "Назначить администратором"
+        rows.insert(0, [(label, f"m:prole:{role}:{p['uid']}")])
     return title, rows
 
 

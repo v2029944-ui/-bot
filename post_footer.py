@@ -40,12 +40,17 @@ def for_draft(did):
 
 def view():
     c = config()
-    return (f"🔗 Ссылка в постах: {'включена' if c['enabled'] else 'выключена'}.\n"
-            f"Маркер: {c['marker']}\nТекст: {c['text']}\nMAX: {c['max'] or 'не задан'}\nTelegram: {c['tg'] or 'не задан'}\n"
-            "Маркер в тексте заменяется ссылкой. Если его нет, ссылка добавляется в конце.\n"
-            "Ссылка видна в варианте на проверке и добавляется в публикации. Для одного адреса в обоих каналах укажите его в обоих полях.",
-            [[("✏️ Текст ссылки", "m:footer_text"), ("Маркер", "m:footer_marker")], [("Адрес MAX", "m:footer_max"), ("Адрес Telegram", "m:footer_tg")],
-             [("Выключить" if c['enabled'] else "Включить", f"m:footer_set:{0 if c['enabled'] else 1}")]])
+    rows = [[("Адрес MAX", "m:footer_max"), ("Адрес Telegram", "m:footer_tg")],
+            [("Текст ссылки", "m:footer_text"), ("Маркер", "m:footer_marker")]]
+    text = (f"🔗 Ссылка в постах {'включена' if c['enabled'] else 'выключена'}\n\n"
+            f"MAX — {c['max'] or 'адрес не задан'}\nTelegram — {c['tg'] or 'адрес не задан'}\n\n"
+            f"Маркер: {c['marker']}\nТекст ссылки: {c['text']}\n\n"
+            "Бот поставит ссылку на месте маркера. Если маркера нет, ссылка появится в конце поста.")
+    if c["enabled"] or c["max"] or c["tg"]:
+        rows.append([("Выключить ссылку" if c["enabled"] else "Включить ссылку", f"m:footer_set:{int(not c['enabled'])}")])
+    else:
+        text += "\n\nУкажите адрес хотя бы для одной платформы, чтобы включить ссылку."
+    return text, rows
 
 
 def validate(field, value):

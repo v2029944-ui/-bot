@@ -109,7 +109,7 @@ def test_admin_changes_roles_with_confirmation():
     a = admin_adapter()
     make_person(a, "77", "Иван", "emp")
     text, rows = run(core.on_menu(a, "1", "m:pset:77"))
-    assert "сейчас: участник" in text and [b[1] for b in rows[0]] == ["m:prole:member:77", "m:prole:adm:77"]
+    assert "Роль — участник" in text and [b[1] for b in rows[0]] == ["m:prole:adm:77"]
     text, rows = run(core.on_menu(a, "1", "m:prole:adm:77"))
     assert "администратор" in text and rows[0][0][1].startswith("m:proleok:adm:77:") and "добавляет и убирает людей" in text
     assert "77" not in a.admins  # без подтверждения ничего не изменилось

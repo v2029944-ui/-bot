@@ -11,7 +11,10 @@ def test_deleted_rules_do_not_leave_gaps_and_old_buttons_keep_identity(tg):
     run(core.on_menu(tg, "1", f"m:del:{ids[1]}"))
     text, rows = core.rules_view()
     assert "1. Первое" in text and "2. Третье" in text
-    assert rows[0][1] == ("🗑 2", f"m:del:{ids[2]}")
+    label, details = rows[0][1]
+    assert label == "№ 2" and details.startswith(f"m:rule_info:{ids[2]}:")
+    text, choices = run(core.on_menu(tg, "1", details))
+    assert "Третье" in text and f"m:del:{ids[2]}:" in str(choices)
     core.rules_command(tg, "1", "/rule_add Новое")
     assert "3. Новое" in core.rules_view()[0]
     core.rules_command(tg, "1", "/rule_del 2")

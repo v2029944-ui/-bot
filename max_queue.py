@@ -136,9 +136,14 @@ def view(all_spaces=None, page=0):
     clause = " WHERE space_id=?" if limited else ""
     args = (spaces.active_id(),) if limited else ()
     counts = dict(queue.execute("SELECT state,COUNT(*) FROM max_inbox" + clause + " GROUP BY state", args).fetchall())
-    text = (f"Обработка материалов: в очереди {counts.get('pending', 0)}, "
-            f"в работе {counts.get('processing', 0)}, с ошибкой {counts.get('failed', 0)}, "
-            f"в карантине {counts.get('quarantined', 0)}.")
+    text = "Обработка материалов"
+    if not any(counts.get(k) for k in ("pending", "processing", "failed", "quarantined")):
+        text += "\nОчередь пуста. Ошибок нет."
+    else:
+        text += (f"\nВ очереди — {counts.get('pending', 0)}\nВ работе — {counts.get('processing', 0)}"
+                 f"\nС ошибкой — {counts.get('failed', 0)}")
+        if counts.get("quarantined"):
+            text += f"\nВ карантине — {counts['quarantined']}. Нужна ручная проверка."
     rows = []
     pages = max(1, (counts.get("failed", 0) + ERRORS_PER_PAGE - 1) // ERRORS_PER_PAGE)
     page = min(max(0, page), pages - 1)
