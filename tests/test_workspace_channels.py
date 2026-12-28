@@ -12,6 +12,7 @@ import core
 import max_
 import spaces
 import tg
+from services.channels import Check
 
 
 @pytest.mark.parametrize("mode", ["success", "uncertain", "changed"])
@@ -71,13 +72,14 @@ def test_lists_normalize_aliases_and_check_every_destination(runtime, monkeypatc
     assert first["tg_channel"] == "-201,-202"
     second = create(ad, 22, "-101,-102", "-203")
     assert second["state"] == "ready"
-    maximum = AsyncMock(return_value="MAX")
-    telegram = AsyncMock(return_value=("TG", None))
+    maximum = AsyncMock(return_value=Check("MAX"))
+    telegram = AsyncMock(return_value=Check("TG"))
     monkeypatch.setattr(max_.Max, "check_channel", maximum)
     monkeypatch.setattr(tg.Telegram, "check_channel", telegram)
     text, _ = run(core.on_menu(ad, "1", "m:channels"))
     assert "пространств: 2" in text
-    assert sorted(c.args[0] for c in maximum.await_args_list) == ["-101", "-101", "-102"]
+    assert sorted(c.args[0] for c in maximum.await_args_list) == ["-101", "-102"]
+    assert "Эта группа MAX также подключена" in text
     assert sorted(c.args[0] for c in telegram.await_args_list) == ["-201", "-202", "-203"]
 
 
@@ -175,7 +177,7 @@ def test_telegram_edits_save_id_and_allow_another_spaces_alias(runtime, monkeypa
 def test_restore_and_channel_diagnostics_detect_existing_telegram_alias(runtime, monkeypatch):
     adapter, _ = runtime
     monkeypatch.setenv("TG_TOKEN", "123456:ABCDEF")
-    monkeypatch.setattr(max_.Max, "check_channel", AsyncMock(return_value="MAX подключён"))
+    monkeypatch.setattr(max_.Max, "check_channel", AsyncMock(return_value=Check("MAX подключён")))
     get_chat = AsyncMock(return_value=ChatFullInfo.model_construct(id=-100123, title="Новости", type="channel"))
     monkeypatch.setattr(Bot, "get_chat", get_chat)
     monkeypatch.setattr(Bot, "get_chat_member", AsyncMock(return_value=ChatMemberAdministrator.model_construct()))
@@ -287,7 +289,7 @@ def test_channel_report_pages_reuse_results_and_survive_one_failed_check(runtime
     async def report(channel):
         if channel == "-102":
             raise TimeoutError
-        return f"{channel} " + "🧰" * 1000
+        return Check(f"{channel} " + "🧰" * 1000)
 
     checked = AsyncMock(side_effect=report)
     monkeypatch.setattr(adapter, "check_channel", checked)

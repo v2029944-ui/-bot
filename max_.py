@@ -26,7 +26,7 @@ import max_queue
 import max_tls
 import post_footer
 import spaces
-from services import publication, review_media, storage, unassigned, video_analysis
+from services import channels, contacts, publication, review_media, storage, unassigned, video_analysis
 from services.people import REVIEW_ALL_BUTTON
 
 log = logging.getLogger("max")
@@ -219,9 +219,9 @@ class Max(core.Adapter):
             raise MaxOperationRejected("MAX не выполнил запрос: " + str(result.get("message") or "success=false"))
         return result
 
-    async def check_channel(self, channel: str) -> str:
+    async def check_channel(self, channel: str) -> channels.Check:
         if not configuration.chat_id(channel):
-            return "MAX: не задан корректный ID группы или канала."
+            return channels.Check("MAX: не задан корректный ID группы или канала.")
         path = f"/chats/{int(channel)}"
         try:
             async with asyncio.timeout(5):
@@ -232,28 +232,32 @@ class Max(core.Adapter):
                 403: "MAX запретил боту доступ к чату.",
                 404: "Чат не найден в MAX.",
             }.get(exc.response.status_code, "не удалось получить сведения о чате.")
-            return f"MAX (ID {channel}): {detail}"
+            return channels.Check(f"MAX (ID {channel}): {detail}")
         except (httpx.HTTPError, TimeoutError, RuntimeError, ValueError):
-            return f"MAX (ID {channel}): не удалось получить сведения о чате."
+            return channels.Check(f"MAX (ID {channel}): не удалось получить сведения о чате.")
         if not isinstance(chat, dict) or chat.get("chat_id") != int(channel):
-            return f"MAX (ID {channel}): API не подтвердил ID чата."
+            return channels.Check(f"MAX (ID {channel}): API не подтвердил ID чата.")
         title = " ".join(str(chat.get("title") or "").split())[:200] or "без названия"
         report = f"MAX: «{title}» (ID {chat['chat_id']})"
+
+        def result(text, access="unknown"):
+            return channels.Check(text, int(channel), title, access)
+
         status = chat.get("status")
         if status != "active":
             status = {"removed": "удалён", "left": "бот вышел", "closed": "закрыт", "suspended": "приостановлен"}.get(
                 status if isinstance(status, str) else "", "неизвестен",
             )
-            return f"{report}\nЧат недоступен боту (статус: {status})."
+            return result(f"{report}\nЧат недоступен боту (статус: {status}).", "left")
         if chat.get("type") not in ("chat", "channel"):
-            return f"{report}\nУказанный чат не является группой или каналом."
+            return result(f"{report}\nУказанный чат не является группой или каналом.", "left")
         try:
             async with asyncio.timeout(5):
                 member = await self.call("GET", f"{path}/members/me")
         except (httpx.HTTPError, TimeoutError, RuntimeError, ValueError):
-            return f"{report}\nНе удалось проверить права бота."
+            return result(f"{report}\nНе удалось проверить права бота.")
         if not isinstance(member, dict) or not isinstance(member.get("is_admin"), bool):
-            return f"{report}\nAPI не вернул сведения о роли бота."
+            return result(f"{report}\nAPI не вернул сведения о роли бота.")
 
         role = "владелец" if member.get("is_owner") else "администратор" if member["is_admin"] else "участник"
         reported = member.get("permissions")
@@ -268,12 +272,14 @@ class Max(core.Adapter):
         if chat["type"] == "channel" and not member.get("is_owner"):
             can_publish = None if permissions is None else bool({"write", "post_edit_delete_message"}.intersection(permissions))
             if not member["is_admin"] or can_publish is False:
-                return f"{report}\nУ бота нет права публикации в канале."
+                return result(f"{report}\nУ бота нет права публикации в канале.", "blocked")
             if can_publish is None:
-                return f"{report}\nMAX не сообщил право публикации."
-        if permissions is None:
-            return f"{report}\nMAX не сообщил список прав."
-        return report
+                return result(f"{report}\nMAX не сообщил право публикации.")
+        if chat["type"] == "channel":
+            return result(f"{report}\nПубликация разрешена.", "admin")
+        if not member["is_admin"] and not member.get("is_owner"):
+            return result(f"{report}\nБот не администратор группы.", "member")
+        return result(report, "admin")
 
     # --- отправка ---
     def forget_uploads(self, paths):
@@ -1275,7 +1281,7 @@ class Max(core.Adapter):
         queue = spaces.queue_db()
         saved = queue.execute("SELECT marker FROM max_poll_cursor WHERE token_hash=?", (self._rate_token,)).fetchone()
         marker = saved[0] if saved else None
-        types = "message_created,message_callback,bot_started"
+        types = ",".join(("message_created", "message_callback", "bot_started", *channels.MAX_EVENTS))
         while True:
             try:
                 started = time.monotonic()
@@ -1289,6 +1295,9 @@ class Max(core.Adapter):
                 # Ошибка любой durable-записи не подтверждает пакет.
                 batch = []
                 for update in data.get("updates", []):
+                    channels.max_event(update)
+                    if update.get("update_type") in channels.MAX_EVENTS:
+                        continue
                     if self._durable_user_update(update):
                         # Preserve MAX order before acknowledging the batch. These calls only
                         # persist events; expensive work happens later in durable workers.
@@ -1365,6 +1374,8 @@ class Max(core.Adapter):
 
     async def handle(self, u: dict):
         try:
+            if u.get("update_type") == "bot_started" and not u.get("_routed"):
+                contacts.remember(u.get("user") or {}, u.get("timestamp"))
             if await spaces.route_update(self, u):
                 return
             kind = u.get("update_type")
@@ -1528,6 +1539,8 @@ class Max(core.Adapter):
                 await self.notify(uid, "⚠️ Не получилось обработать материал. Попробуйте ещё раз позже.")
 
     async def on_message(self, m: dict, source_key=None):
+        if (m.get("recipient") or {}).get("chat_type", "dialog") == "dialog":
+            contacts.remember(m.get("sender") or {}, m.get("timestamp"))
         if await spaces.route_message(self, m, source_key):
             return
         if (m.get("recipient") or {}).get("chat_type", "dialog") != "dialog":

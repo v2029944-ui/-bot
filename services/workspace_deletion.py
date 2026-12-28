@@ -71,6 +71,7 @@ def _forget(sid, archived, identity):
         if db.execute(f"DELETE FROM {table} WHERE id=?", (sid,)).rowcount != 1:
             raise ValueError("Пространство уже изменилось")
         db.execute("DELETE FROM workspace_routes WHERE sid=?", (sid,))
+        db.execute("DELETE FROM dialog_state WHERE kind='channel_report'")
         # Keep a non-matching choice so the next upload cannot silently go to another team.
         db.execute("UPDATE prefs SET value='' WHERE platform='max' AND key='submission_team' AND value=?", (str(sid),))
         db.execute("DELETE FROM max_handoff_failures WHERE space_id=?", (sid,))

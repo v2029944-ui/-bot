@@ -29,6 +29,7 @@ from aiogram.types import (
 import configuration
 import core
 import post_footer
+from services.channels import Check
 
 CAPTION_LIMIT = 1000
 
@@ -78,7 +79,7 @@ class Telegram(core.Adapter):
             raise ValueError(f"Не удалось определить ID канала Telegram {channel}. Проверьте адрес и доступ бота.") from exc
         return str(chat.id)
 
-    async def check_channel(self, channel: str) -> tuple[str, int | None]:
+    async def check_channel(self, channel: str) -> Check:
         target = channel.removeprefix("user:")
         chat_id = int(target) if configuration.chat_id(target) else target
         try:
@@ -95,28 +96,33 @@ class Telegram(core.Adapter):
                 detail = "чат не найден в Telegram."
             else:
                 detail = "не удалось получить сведения о чате."
-            return f"Telegram ({channel}): {detail}", None
+            return Check(f"Telegram ({channel}): {detail}")
         title = " ".join((chat.title or chat.first_name or "").split())[:200] or "без названия"
         report = f"Telegram: «{title}» (ID {chat.id})"
         if chat.type == ChatType.PRIVATE:
-            return f"{report}\nTelegram не сообщает права отправки в личный чат.", chat.id
+            return Check(f"{report}\nЭто личный чат, выберите группу или канал.")
         try:
             async with asyncio.timeout(5):
                 member = await self.bot.get_chat_member(chat.id, self.bot.id)
         except (AiogramError, TimeoutError):
-            return f"{report}\nНе удалось проверить права бота.", chat.id
+            return Check(f"{report}\nНе удалось проверить права бота.", chat.id, title)
 
+        access = "member"
         if isinstance(member, ChatMemberOwner):
+            access = "admin"
             rights = "бот — владелец чата."
         elif isinstance(member, (ChatMemberLeft, ChatMemberBanned)) or (
             isinstance(member, ChatMemberRestricted) and not member.is_member
         ):
+            access = "left"
             rights = "бот не состоит в чате."
         elif chat.type == ChatType.CHANNEL:
             can_publish = member.can_post_messages if isinstance(member, ChatMemberAdministrator) else False
+            access = {True: "admin", False: "blocked", None: "unknown"}[can_publish]
             rights = {True: "есть право публикации в канале.", False: "нет права публикации в канале.",
                       None: "Telegram не сообщил право публикации."}[can_publish]
         elif isinstance(member, ChatMemberAdministrator):
+            access = "admin"
             rights = "бот — администратор группы."
         else:
             allowed = member if isinstance(member, ChatMemberRestricted) else chat.permissions
@@ -127,7 +133,7 @@ class Telegram(core.Adapter):
                 )) + "."
             else:
                 rights = "Telegram не сообщил права отправки."
-        return f"{report}\nПрава бота: {rights}", chat.id
+        return Check(f"{report}\nПрава бота: {rights}", chat.id, title, access)
 
     async def _send(self, chat, photo, post, kb=None, track=False, silent=False, video=None):
         # видео уходит самим файлом (до 50 МБ), а не картинкой-превью

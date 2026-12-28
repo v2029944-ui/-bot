@@ -99,6 +99,9 @@ def clean_state(monkeypatch):
     core.db.execute("DELETE FROM rules")
     core.db.execute("DELETE FROM common_rules")
     core.db.execute("DELETE FROM max_poll_cursor")
+    for table in ("max_contacts", "directory_chats"):
+        if core.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+            core.db.execute(f"DELETE FROM {table}")
     for t in ("people", "requests", "settings", "prefs", "deferred", "max_inbox", "max_actions", "max_handoff_failures", "max_handoff_notices", "max_draft_ui", "max_draft_recipient", "max_approval_delivery", "max_notices", "max_ui_cleanup", "command_results", "rate_events"):
         core.db.execute(f"DELETE FROM {t}")
     core.db.commit()
