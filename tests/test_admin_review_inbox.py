@@ -409,7 +409,7 @@ def test_cancel_command_invalidates_bulk_confirmation_in_management_panel(runtim
 
 
 @pytest.mark.parametrize("old_revision", [False, True])
-def test_archiving_waits_for_terminal_card_cleanup(runtime, monkeypatch, old_revision):
+def test_deletion_waits_for_terminal_card_cleanup(runtime, monkeypatch, old_revision):
     ad, _ = runtime
     child = spaces.get(create(ad)["id"])
     own = child.memory["ADAPTERS"]["max"]
@@ -423,9 +423,9 @@ def test_archiving_waits_for_terminal_card_cleanup(runtime, monkeypatch, old_rev
     connect(monkeypatch, api, [ad, own])
     draft(child.db, 1, "Черновик команды", 1)
 
-    async def archive():
-        _, rows = await core.on_menu(ad, "1", f"m:space_archive:{child.id}")
-        result, _ = await core.on_menu(ad, "1", rows[0][0][1])
+    async def delete():
+        _, rows = await core.on_menu(ad, "1", f"m:space_delete:{child.id}")
+        result, _ = await core.on_menu(ad, "1", rows[1][0][1])
         return result
 
     async def scenario():
@@ -439,7 +439,7 @@ def test_archiving_waits_for_terminal_card_cleanup(runtime, monkeypatch, old_rev
                 core.db.commit()
             card = f"m{api.n}"
             core._set(1, status="deleted")
-        assert "ещё убирает закрытые карточки" in await archive()
+        assert "ещё убирает закрытые карточки" in await delete()
         assert child.id in spaces.OPEN and card in api.messages
         with spaces.enter(child):
             await own.cleanup_stale_buttons()
@@ -448,7 +448,7 @@ def test_archiving_waits_for_terminal_card_cleanup(runtime, monkeypatch, old_rev
                 await own.cleanup_stale_buttons()
                 assert not any(b["payload"].startswith(f"w:{child.id}:d:") for b in buttons(api.messages["m1"]))
         assert card not in api.messages
-        assert "перемещено в архив" in await archive()
+        assert "удалено" in await delete()
         assert child.id not in spaces.OPEN
 
     run(scenario())

@@ -64,6 +64,17 @@ def create(ad, owner=11, maximum=-101, telegram=None):
     return row
 
 
+async def seed_legacy_archive(sid):
+    """Model data left by a release with the old archive action."""
+    space = spaces.OPEN.pop(sid)
+    db = spaces.root().db
+    db.execute("INSERT INTO archived_workspaces SELECT id,name,owner,max_channel,tg_channel FROM workspaces WHERE id=?",
+               (sid,))
+    db.execute("DELETE FROM workspaces WHERE id=?", (sid,))
+    db.commit()
+    await spaces.close_space(space)
+
+
 def seed_service_only():
     db = spaces.root().db
     db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('root_management_only','1')")
@@ -688,18 +699,16 @@ def test_global_admin_can_open_archive_and_restore_workspace(runtime, monkeypatc
         message, _ = await press(1, open_people)
         assert "Люди" in message
         assert spaces.for_user("1") == sid
-        message, _ = await press(11, f"w:{sid}:m:space_archive:{sid}")
+        message, _ = await press(11, f"w:{sid}:m:space_delete:{sid}")
         assert "главный администратор" in message
 
-        async def archive():
-            _, rows = await press(1, f"w:0:m:space_archive:{sid}")
-            return await press(1, f"w:0:{rows[0][0][1]}")
-
-        assert "черновики" in (await archive())[0]
+        _, rows = await press(1, f"w:0:m:space_delete:{sid}")
+        assert "черновики" in (await press(1, f"w:0:{rows[1][0][1]}"))[0]
         assert spaces.settings_record(sid)
         space.db.execute("UPDATE drafts SET status='deleted',closed_at=?", (time.time(),))
         space.db.commit()
-        assert "перемещено в архив" in (await archive())[0]
+        spaces.select_for_user("33", sid)
+        await seed_legacy_archive(sid)
         assert spaces.settings_record(sid) is None and sid not in spaces.OPEN
         assert "недоступно" in (await press(1, open_people))[0]
         assert spaces.for_user("11") == 0

@@ -5,7 +5,7 @@ import pytest
 from aiogram import Bot
 from aiogram.types import ChatFullInfo, ChatMemberAdministrator, ChatMemberMember, ChatPermissions
 from conftest import run
-from test_workspace_settings import create, preview, seed_service_only
+from test_workspace_settings import create, preview, seed_legacy_archive, seed_service_only
 from test_workspace_settings import runtime as runtime
 
 import core
@@ -92,8 +92,7 @@ def test_service_checks_all_workspaces_except_archived_and_management_only(runti
     spaces.get(first).memory["ADAPTERS"]["tg"].channel = "@first_channel"
     second = create(adapter, 22, -102)["id"]
     archived = create(adapter, 33, -103)["id"]
-    _, rows = run(core.on_menu(adapter, "1", f"m:space_archive:{archived}"))
-    assert "перемещено в архив" in run(core.on_menu(adapter, "1", rows[0][0][1]))[0]
+    run(seed_legacy_archive(archived))
     spaces.select_for_user("1", second)
     _, rows = run(core.on_menu(adapter, "1", f"m:space:{first}"))
     assert all("Проверить каналы" not in label for row in rows for label, _ in row)
@@ -189,8 +188,7 @@ def test_restore_and_channel_diagnostics_detect_existing_telegram_alias(runtime,
     assert f"также подключена в пространстве №{second}" in text
     assert get_chat.await_count == 2  # the checks reuse the resolved IDs to report duplicates
 
-    _, rows = run(core.on_menu(adapter, "1", f"m:space_archive:{second}"))
-    assert "перемещено в архив" in run(core.on_menu(adapter, "1", rows[0][0][1]))[0]
+    run(seed_legacy_archive(second))
     _, rows = run(core.on_menu(adapter, "1", f"m:space_restore:{second}"))
     run(core.on_menu(adapter, "1", rows[0][0][1]))
     assert not spaces.archived_record(second)

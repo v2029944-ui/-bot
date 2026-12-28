@@ -922,8 +922,8 @@ def settings_card(sid):
     buttons = [[("✏️ Изменить настройки", f"m:space_fields:{sid}")]]
     if (sid and row["state"] == "ready") or (not sid and not management_only()):
         buttons.append([("👥 Люди", f"w:{sid}:m:people"), ("⚙️ Настройки постов", f"w:{sid}:m:post_settings")])
-    if sid and row["state"] == "ready":
-        buttons.append([("🗃 Архивировать пространство", f"m:space_archive:{sid}")])
+    if sid:
+        buttons.append([("🗑 Удалить пространство", f"m:space_delete:{sid}")])
     buttons.append([("← Команды и люди", "m:spaces")])
     return "Пространство: " + _workspace_details(*settings_values(row)), buttons
 
@@ -1108,14 +1108,14 @@ async def settings_input(adapter, uid, text):
     return True
 
 
-def settings_busy(space):
+def queue_busy(sid):
     queue = root().db
     if queue.execute("SELECT 1 FROM max_inbox WHERE space_id=? AND state IN ('pending','processing') LIMIT 1",
-                     (space.id,)).fetchone():
+                     (sid,)).fetchone():
         return True
     if queue.execute("""SELECT 1 FROM max_actions
                         WHERE state IN ('handoff','handoff_processing') AND space_id=? LIMIT 1""",
-                     (space.id,)).fetchone():
+                     (sid,)).fetchone():
         return True
     # Before routing is frozen the final workspace depends on preceding callbacks in
     # the same per-user queue. It is unsafe to attribute such a material to one space,
@@ -1128,8 +1128,13 @@ def settings_busy(space):
             continue
         if payload.get("_material_to_inbox"):
             return True
-    return bool(space.db.execute("SELECT 1 FROM drafts WHERE status IN ('publishing','regenerating') OR "
-                                 "(status='pending' AND COALESCE(published_to,'')!='') LIMIT 1").fetchone())
+    return False
+
+
+def settings_busy(space):
+    return queue_busy(space.id) or bool(space.db.execute(
+        "SELECT 1 FROM drafts WHERE status IN ('publishing','regenerating') OR "
+        "(status='pending' AND COALESCE(published_to,'')!='') LIMIT 1").fetchone())
 
 
 def _settings_conflict(sid, before) -> str | None:
@@ -1295,33 +1300,44 @@ async def settings_menu(adapter, uid, payload, parts):
 async def lifecycle_menu(adapter, uid, payload, parts):
     import secrets
 
-    if active_id() or adapter.name != "max" or not global_admin(uid):
-        return "⛔ Архивом управляет главный администратор.", None
+    from services import workspace_deletion
+
+    if not global_admin(uid) or active_id() or adapter is not root().adapters["max"]:
+        return "⛔ Пространствами управляет главный администратор.", None
     action = parts[1]
     key = ("max", str(uid))
     state = settings_state()
     if action == "space_apply":
         saved = state.get(key, {})
-        if "archive" not in saved or saved.get("payload") != payload:
+        if saved.get("payload") != payload:
             return "Подтверждение устарело. Откройте пространство заново.", None
         state.pop(key)
-        return await apply_lifecycle(saved)
+        if saved.get("action") in ("space_delete", "space_delete_archived"):
+            return await workspace_deletion.apply(saved)
+        if saved.get("action") == "space_restore" or saved.get("archive") is False:
+            return await restore_space(saved)
+        return "Подтверждение устарело. Откройте пространство заново.", None
     if action == "spaces_archive":
         page = int(parts[2]) if len(parts) == 3 and parts[2].isdigit() and len(parts[2]) < 8 else 0
         return view(page, archived=True)
-    if len(parts) != 3 or not parts[2].isdigit() or len(parts[2]) > 9:
+    if len(parts) != 3 or not parts[2].isascii() or not parts[2].isdigit() or len(parts[2]) > 9:
         return "Пространство не найдено.", None
     sid = int(parts[2])
-    archive = action == "space_archive"
-    row = settings_record(sid) if archive and sid else archived_record(sid)
+    if not sid or action not in ("space_delete", "space_delete_archived", "space_restore"):
+        return "Действие недоступно. Откройте «Команды и люди» заново.", None
+    row = settings_record(sid) if action == "space_delete" else archived_record(sid)
     if not row:
         return "Пространство не найдено.", None
     payload = f"m:space_apply:{secrets.token_urlsafe(12)}"
-    state[key] = {"sid": sid, "archive": archive, "before": settings_values(row), "payload": payload}
-    if archive:
-        return (f"Архивировать «{row['name']}»? Пространство перестанет принимать материалы. "
-                "Его настройки, база и файлы сохранятся.",
-                [[("Архивировать", payload), ("Отмена", f"m:space:{sid}")]])
+    state[key] = {"sid": sid, "action": action, "before": settings_values(row), "payload": payload,
+                  "expires": time.time() + 600}
+    if action != "space_restore":
+        back = "m:spaces_archive" if action == "space_delete_archived" else f"m:space:{sid}"
+        return (f"Удалить пространство «{row['name']}» №{sid} навсегда?\n\n"
+                "Будут удалены его база, настройки, список участников и медиафайлы. "
+                "Восстановить пространство через бота будет нельзя. "
+                "Группы, опубликованные посты и другие пространства сохранятся.",
+                [[("Отмена", back)], [(f"🗑 Удалить №{sid} навсегда", payload)]])
     return (f"Вернуть «{row['name']}» в рабочие пространства?",
             [[("Восстановить", payload), ("Отмена", "m:spaces_archive")]])
 
@@ -1337,77 +1353,45 @@ def clear_workspace_confirmations(sid):
             state.pop(key, None)
 
 
-async def apply_lifecycle(saved):
+async def restore_space(saved):
     import core
 
-    sid, archive = saved["sid"], saved["archive"]
-    row = settings_record(sid) if archive else archived_record(sid)
+    sid = saved["sid"]
+    row = archived_record(sid)
     if not sid or not row or settings_values(row) != saved["before"]:
         return "Пространство уже изменилось. Откройте его заново.", None
     if update_in_progress():
         return "Обновление ещё проверяется. Повторите действие через пару минут.", None
     db = root().db
-    if archive:
-        space = OPEN.get(sid)
-        if space is None:
-            return "Откройте пространство после восстановления его работы, затем повторите архивацию.", None
-        unfinished = space.db.execute("SELECT 1 FROM drafts WHERE status='pending' LIMIT 1").fetchone()
-        failed = db.execute("SELECT 1 FROM max_inbox WHERE space_id=? AND state='failed' LIMIT 1", (sid,)).fetchone()
-        notices = db.execute("SELECT 1 FROM max_handoff_notices WHERE space_id=? AND state IN ('pending','sending') LIMIT 1",
-                             (sid,)).fetchone()
-        if ACTIVE[sid] or settings_busy(space) or unfinished or failed or notices:
-            return "Завершите обработку материалов и разберите черновики на проверке перед архивацией.", None
-        review_cards = space.db.execute("""SELECT 1 FROM max_draft_ui u JOIN drafts d ON d.id=u.did
-                                           WHERE d.status IN ('published','deleted','expired') LIMIT 1""").fetchone()
-        if review_cards:
-            return ("Бот ещё убирает закрытые карточки из чата. Повторите архивацию после очистки.",
-                    [[("← К пространству", f"m:space:{sid}")]])
-        try:
-            affected = [uid for uid in space.memory["ADAPTERS"]["max"].allowed if for_user(uid) == sid]
-            db.executemany("INSERT OR REPLACE INTO workspace_routes(uid,sid) VALUES(?,?)",
-                           [(uid, sid) for uid in affected])
-            db.execute("INSERT INTO archived_workspaces VALUES(?,?,?,?,?)", (sid, *settings_values(row)))
-            db.execute("DELETE FROM workspaces WHERE id=?", (sid,))
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-        OPEN.pop(sid)
-        clear_workspace_confirmations(sid)
-        WAITING_MEMBER.difference_update({key for key in WAITING_MEMBER if key[0] == sid})
-        await close_space(space)
-    else:
-        try:
-            values = _normalized_settings(settings_values(row), sid, None)
-            if values[3]:
-                values[3] = await _resolve_telegram_channels(values[3])
-                current = archived_record(sid)
-                if not current or settings_values(current) != saved["before"]:
-                    return "Пространство уже изменилось. Откройте его заново.", None
-                if update_in_progress():
-                    return "Обновление ещё проверяется. Повторите действие через пару минут.", None
-                validate_settings(values, sid, None)
-        except ValueError as exc:
-            return core.err(exc), None
-        try:
-            db.execute("INSERT INTO workspaces(id,name,owner,max_channel,tg_channel,state) VALUES(?,?,?,?,?,'provisioning')",
-                       (sid, *values))
-            db.execute("DELETE FROM archived_workspaces WHERE id=?", (sid,))
-            db.commit()
-        except sqlite3.IntegrityError:
-            db.rollback()
-            return "Владелец уже привязан к рабочему пространству.", None
-        except BaseException:
-            db.rollback()
-            raise
-        clear_workspace_confirmations(sid)
-        try:
-            get(sid)
-        except Exception:
-            return "Пространство возвращено в список. Бот повторит попытку его запуска.", view()[1]
-        return settings_card(sid)
-    text, rows = view()
-    return "Пространство перемещено в архив.\n\n" + text, rows
+    try:
+        values = _normalized_settings(settings_values(row), sid, None)
+        if values[3]:
+            values[3] = await _resolve_telegram_channels(values[3])
+            current = archived_record(sid)
+            if not current or settings_values(current) != saved["before"]:
+                return "Пространство уже изменилось. Откройте его заново.", None
+            if update_in_progress():
+                return "Обновление ещё проверяется. Повторите действие через пару минут.", None
+            validate_settings(values, sid, None)
+    except ValueError as exc:
+        return core.err(exc), None
+    try:
+        db.execute("INSERT INTO workspaces(id,name,owner,max_channel,tg_channel,state) VALUES(?,?,?,?,?,'provisioning')",
+                   (sid, *values))
+        db.execute("DELETE FROM archived_workspaces WHERE id=?", (sid,))
+        db.commit()
+    except sqlite3.IntegrityError:
+        db.rollback()
+        return "Владелец уже привязан к рабочему пространству.", None
+    except BaseException:
+        db.rollback()
+        raise
+    clear_workspace_confirmations(sid)
+    try:
+        get(sid)
+    except Exception:
+        return "Пространство возвращено в список. Бот повторит попытку его запуска.", view()[1]
+    return settings_card(sid)
 
 
 def view(page=0, archived=False):
@@ -1418,7 +1402,8 @@ def view(page=0, archived=False):
     if archived:
         lines, buttons = ["Архив пространств"], []
         for row in rows:
-            buttons.append([(f"↩️ {row['name'][:40]} · №{row['id']}", f"m:space_restore:{row['id']}")])
+            buttons.append([(f"↩️ {row['name'][:40]} · №{row['id']}", f"m:space_restore:{row['id']}"),
+                            ("🗑 Удалить", f"m:space_delete_archived:{row['id']}")])
         if not rows:
             lines.append("Архив пуст.")
     else:
@@ -1435,7 +1420,9 @@ def view(page=0, archived=False):
         buttons.append([("← Команды и люди", "m:spaces")])
     else:
         buttons.append([("👤 Без пространства", "m:unassigned")])
-        buttons.extend([[("➕ Создать пространство", "m:space_add")], [("🗃 Архив пространств", "m:spaces_archive")]])
+        buttons.append([("➕ Создать пространство", "m:space_add")])
+        if root().db.execute("SELECT 1 FROM archived_workspaces LIMIT 1").fetchone():
+            buttons.append([("🗃 Архив пространств", "m:spaces_archive")])
     return "\n".join(lines), buttons
 
 
@@ -1572,7 +1559,12 @@ class Maintenance:
     async def run(self):
         import core
         import ops
+        from services import workspace_deletion
         while True:
+            try:
+                await workspace_deletion.retry_pending()
+            except sqlite3.Error:
+                core.log.exception("Не удалось проверить очередь удаления пространств")
             for row in root().db.execute("SELECT id FROM workspaces WHERE state!='ready'").fetchall():
                 try:
                     get(row["id"])
