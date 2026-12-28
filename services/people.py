@@ -191,13 +191,10 @@ def menu_for(adapter: core.Adapter, uid) -> list:
     if not core.is_admin(adapter, uid):
         return []
     if spaces.INSTALLED and core.is_global_admin(adapter, uid):
-        rows = [[(REVIEW_ALL_BUTTON, "m:pending:all:0")],
+        return [[(REVIEW_ALL_BUTTON, "m:pending:all:0")],
                 [("👥 Команды и люди", "m:spaces")],
                 [("📝 Общие правила", "m:common_rules")],
                 [("🛠 Обслуживание", "m:service")]]
-        if spaces.only_global_admins() and len(spaces.submission_teams(uid)) > 1:
-            rows.insert(2, [("📥 Куда отправлять материалы", "m:send_teams:0")])
-        return rows
     return workspace_menu(adapter, uid)
 
 
