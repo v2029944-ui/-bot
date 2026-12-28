@@ -97,6 +97,8 @@ def status():
         return "Разбор видео недоступен."
     if mode() == "economy":
         return "Разбор видео · Экономный · только кадры"
+    if _selection()[0] not in _model_choices():
+        return "Модель для видео недоступна. Выберите другую в разделе «Разбор видео»."
     return f"Разбор видео · {MODES[mode()]} · {LABELS[_selection()[0]]}"
 
 
@@ -109,10 +111,13 @@ def mode_menu(parts, uid):
         return UNAVAILABLE, back
     index, revision = _selection()
     version = _revision(revision)
+    choices = _model_choices()
     message = ""
     if parts[1] != "video_mode":
         if len(parts) != 4 or parts[2] != version:
             message = "Настройки изменились. Выберите режим заново."
+        elif index not in choices and (parts[1] == "video_mode_confirm" or parts[3] == "auto"):
+            message = "Сначала выберите доступную модель."
         elif parts[1] == "video_mode_confirm":
             if saved != ":".join(parts):
                 message = "Подтверждение устарело. Выберите режим заново."
@@ -145,8 +150,11 @@ def mode_menu(parts, uid):
             "Экономный — только кадры.")
     saved_mode = _mode_setting()[0]
     rows = [[(label, f"m:video_mode_set:{version}:{name}")] for name, label in MODES.items()
-            if name != current or current != saved_mode]
-    if len(_model_choices()) > 1:
+            if (name != current or current != saved_mode) and (name != "auto" or index in choices)]
+    if index not in choices:
+        text = (f"Модель {LABELS[index]} недоступна. Чтобы разбирать видео со звуком, "
+                "выберите другую модель. Автоматический разбор останется выключенным до подтверждения.")
+    if any(option != index for option in choices):
         rows.append([("Сменить модель", "m:video_model")])
     return (message + "\n\n" if message else "") + text, rows + back
 

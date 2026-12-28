@@ -304,6 +304,24 @@ def test_retry_after_download_failure_keeps_admission_without_new_video_charge(a
     assert not max_queue.cache_dir(key).exists()
 
 
+def test_switch_from_unavailable_gemini_to_only_remaining_astra(mx, dual, monkeypatch):
+    _, rows = run(core.on_menu(mx, "5", "m:video_model"))
+    gemini = next(p for row in rows for label, p in row if "Gemini 3.1" in label)
+    run(core.on_menu(mx, "5", gemini))
+    pick(mx, "auto")
+    monkeypatch.setenv("LLM_BASE_URL", "https://example.invalid/v1")
+    text, rows = run(core.on_menu(mx, "5", "m:video_mode"))
+    assert "m:video_model" in {p for row in rows for _, p in row}
+    assert "недоступна" in text and video_analysis.mode() == "manual"
+    _, rows = run(core.on_menu(mx, "5", "m:video_model"))
+    astra = next(p for row in rows for label, p in row if "Astra" in label)
+    run(core.on_menu(mx, "5", astra))
+    text, rows = run(core.on_menu(mx, "5", "m:video_mode"))
+    assert "Astra" in text and "недоступна" not in text
+    assert "m:video_model" not in {p for row in rows for _, p in row}
+    assert video_analysis.mode() == "manual" and not dual
+
+
 def test_removing_key_or_disabling_vision_stops_auto(mx, dual, mp4, llm, monkeypatch):
     pick(mx, "auto")
     monkeypatch.setenv("LLM_VISION", "0")
