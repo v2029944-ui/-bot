@@ -389,7 +389,7 @@ async def _navigation_menu(adapter, uid, act, parts, payload):
         if act == "space_add":
             spaces.select_for_user(uid, 0)
             spaces.WAITING_CREATE.add(uid)
-            return spaces.INPUT_HELP, input_rows(adapter, uid)
+            return spaces.input_help(), input_rows(adapter, uid)
         return spaces.view(_menu_page(parts[2:]))
     if act in ("admin", "menu"):
         if spaces.INSTALLED and core.is_global_admin(adapter, uid):
@@ -725,6 +725,11 @@ async def on_text(adapter: core.Adapter, user_id, text: str) -> bool:
         comparison.picker_state().pop((adapter.name, uid), None)
     if cmd == "/status":
         return await _status_input(adapter, uid)
+    if (spaces.only_global_admins() and adapter.name == "max" and
+            (cmd == "/team" or (cmd in ("/menu", "/myspace") and not core.is_admin(adapter, uid)
+                                and len(spaces.submission_teams(uid)) > 1))):
+        await adapter.send_menu(uid, *spaces.submission_menu(uid))
+        return True
     if spaces.INSTALLED and await spaces.settings_input(adapter, uid, t):
         return True
     if spaces.INSTALLED and await spaces.create_input(adapter, uid, t):

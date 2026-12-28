@@ -18,7 +18,7 @@ def _assigned():
     ids = set(spaces.global_admin_ids())
     if not spaces.management_only():
         ids.update(main.allowed or ())
-    ids.update(r["owner"] for r in root.db.execute("SELECT owner FROM workspaces"))
+    ids.update(r["owner"] for r in root.db.execute("SELECT owner FROM workspaces WHERE owner IS NOT NULL"))
     for space in spaces.OPEN.values():
         ids.update(space.memory["ADAPTERS"]["max"].allowed or ())
     return ids

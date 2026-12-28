@@ -206,6 +206,15 @@ def only_global_admins():
     return INSTALLED and getattr(root().adapters["max"], "global_admin_only", False)
 
 
+def _team_access(owner):
+    # NULL is deliberately not an account. Only use IDs from actual configuration.
+    members = [owner] if owner else []
+    admins = list(dict.fromkeys([*global_admin_ids(), *members]))
+    if not admins:
+        raise ValueError("Для этого пространства нужно настроить MAX_ADMINS.")
+    return members, admins
+
+
 def management_only(db=None):
     if db is None:
         if not INSTALLED:
@@ -266,9 +275,8 @@ def _get(sid):
             core.PHOTOS.mkdir(parents=True, exist_ok=True)
             core.VIDEOS.mkdir(parents=True, exist_ok=True)
             root_max = root().adapters["max"]
-            owner = row["owner"]
-            admins = list(dict.fromkeys([*global_admin_ids(), owner]))
-            ad = Max(root_max.http.headers["Authorization"], row["max_channel"], [owner], [owner], admins)
+            members, admins = _team_access(row["owner"])
+            ad = Max(root_max.http.headers["Authorization"], row["max_channel"], members, members, admins)
             ad.workspace_id = sid
             memory["ADAPTERS"]["max"] = ad
             import os
@@ -367,9 +375,19 @@ def archived_selection(uid):
 def submission_teams(uid) -> dict[int, str]:
     """A sender can choose between teams where they have participant access."""
     uid = str(uid)
+    teams: dict[int, str] = {}
+    if only_global_admins():
+        import core
+        # Never offer the service workspace or a team the sender cannot use.
+        with enter(None):
+            if not management_only() and core.is_member(root().adapters["max"], uid):
+                teams[0] = root().name
+        for sid, space in sorted(OPEN.items()):
+            if uid in space.memory["ADAPTERS"]["max"].allowed:
+                teams[sid] = space.name
+        return teams
     if global_admin(uid):
         return {}
-    teams: dict[int, str] = {}
     if uid in root().adapters["max"].admins:
         return teams
     if not management_only() and _root_allows(uid):
@@ -383,19 +401,65 @@ def submission_teams(uid) -> dict[int, str]:
     return teams
 
 
-def submission_workspace(uid):
+def submission_workspace(uid, teams=None):
     uid = str(uid)
-    teams = submission_teams(uid)
+    if teams is None:
+        teams = submission_teams(uid)
     if teams:
         saved = root().db.execute("SELECT value FROM prefs WHERE platform='max' AND uid=? AND key='submission_team'",
                                   (uid,)).fetchone()
         for sid in teams:
             if saved and str(sid) == saved["value"]:
                 return sid
+        if only_global_admins():
+            # Do not let an admin's navigation or revoked access silently redirect a post.
+            return next(iter(teams)) if not saved and len(teams) == 1 else None
     sid = for_user(uid)
     if not sid and archived_selection(uid):
         return min(teams) if teams else None
     return sid
+
+
+def submission_menu(uid, page=0):
+    teams = submission_teams(uid)
+    if not teams:
+        return "Нет доступных рабочих команд. Обратитесь к администратору.", None
+    current = submission_workspace(uid, teams)
+    page = min(page, (len(teams) - 1) // 10)
+    rows = [[(f"{'✅ ' if sid == current else ''}{name[:42]} · №{sid}", f"w:0:m:send_team:{sid}")]
+            for sid, name in list(teams.items())[page * 10:page * 10 + 10]]
+    nav = []
+    if page:
+        nav.append(("← Назад", f"w:0:m:send_teams:{page - 1}"))
+    if (page + 1) * 10 < len(teams):
+        nav.append(("Далее →", f"w:0:m:send_teams:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    return "Выберите команду для следующих материалов. Сменить её можно командой /team.", rows
+
+
+async def _submission_callback(adapter, cb, uid, payload):
+    await adapter.answer_callback(cb, notification=None)
+    _, action, number = payload.split(":", 2)
+    if not (number.isascii() and number.isdigit() and len(number) <= 9):
+        return
+    if action == "send_teams":
+        await adapter.send_notice_menu(uid, *submission_menu(uid, int(number)), global_menu=True)
+        return
+    # Recheck access at the time of the click. Selection grants no additional rights.
+    sid = int(number)
+    teams = submission_teams(uid)
+    if sid not in teams:
+        await adapter.notify(uid, "Эта команда больше недоступна. Проверьте список через /team.")
+        return
+    db = root().db
+    db.execute("INSERT OR REPLACE INTO prefs(platform,uid,key,value) VALUES('max',?,'submission_team',?)",
+               (uid, str(sid)))
+    db.commit()
+    # The next attachment must not replace media in a previously opened draft.
+    clear_media_input(uid)
+    await adapter.notify(uid, f"Выбрана команда «{teams[sid]}» №{sid}. Пришлите фото или видео с подписью. "
+                              "Сменить команду можно через /team.")
 
 
 def route_submission(message):
@@ -513,7 +577,10 @@ def stamp(update):
         clear_menu_input(uid)
     continuing = bool(text) and not body.get("attachments") and (not text.startswith("/") or text == "/cancel")
     message = {**message, "_space": for_user(uid, continue_input=continuing)}
-    if text in ("/admin", "/menu", "/myspace") and global_admin(uid):
+    if only_global_admins() and text.split("@", 1)[0].lower() == "/team":
+        # A saved navigation route may refer to a team that has since been archived.
+        message["_space"] = 0 if global_admin(uid) else next(iter(submission_teams(uid)), 0)
+    elif text in ("/admin", "/menu", "/myspace") and global_admin(uid):
         message["_space"] = 0
         select_for_user(uid, 0)
     elif global_admin(uid) and text and text.split(maxsplit=1)[0].split("@")[0].lower() == "/status":
@@ -584,6 +651,9 @@ async def _route_callback(adapter, update):
         await adapter.on_callback(update["callback"])
         return True
     uid = str(cb["user"]["user_id"])
+    if only_global_admins() and sid == 0 and payload.startswith(("m:send_team:", "m:send_teams:")):
+        await _submission_callback(adapter, update["callback"], uid, payload)
+        return True
     if is_team_choice(payload):
         await adapter.reject_participant_callback(
             {**cb, "message": update.get("message")},
@@ -678,6 +748,21 @@ INPUT_HELP = ("Отправьте строки:\nНазвание простра
               "Четвёртую строку можно пропустить. До 8 групп на платформу через запятую.\nПосты отправляются во все указанные группы.")
 
 
+def input_help():
+    if not only_global_admins():
+        return INPUT_HELP
+    return ("Пришлите одним сообщением, каждую строку отдельно\n"
+            "1. Название пространства\n2. ID групп MAX\n3. ID или @имена групп Telegram\n\n"
+            "Например\nМастерская\n-101, -102\n@workshop_news\n\n"
+            "Без Telegram пропустите третью строку или поставьте «-». "
+            "До 8 групп на платформу через запятую. Посты отправляются во все указанные группы.")
+
+
+def _workspace_details(name, owner, maximum, telegram):
+    ownership = "" if only_global_admins() or not owner else f"Владелец MAX: {owner}\n"
+    return f"{name}\n{ownership}Группы MAX: {maximum}\nГруппы Telegram: {telegram or 'не подключена'}"
+
+
 def configured_root(db):
     """An explicit DB override wins over bootstrap .env values, including empty Telegram."""
     row = db.execute("SELECT value FROM settings WHERE key='root_workspace'").fetchone()
@@ -753,18 +838,31 @@ def normalize_field(field, value):
     raise ValueError(FIELD_PROMPTS[field])
 
 
-def parse_settings(text, sid=None, before=None):
-    parts = [line.strip() for line in text.strip().splitlines()]
-    if len(parts) == 3:
-        parts.append("")
-    if len(parts) != 4:
-        raise ValueError(INPUT_HELP)
-    try:
-        values = [normalize_field(field, value) for field, value in zip(FIELDS, parts)]
-    except ValueError:
-        raise ValueError(INPUT_HELP) from None
+def _normalized_settings(parts, sid, before):
+    values = [None if field == "owner" and value is None else normalize_field(field, value or "")
+              for field, value in zip(FIELDS, parts)]
     validate_settings(values, sid, before)
     return values
+
+
+def parse_settings(text, sid=None, before=None):
+    parts = [line.strip() for line in text.strip().splitlines()]
+    implicit = only_global_admins()
+    required = 2 if implicit else 3
+    if len(parts) not in (required, required + 1):
+        raise ValueError(input_help())
+    if len(parts) == required:
+        parts.append("")
+    if implicit:
+        # Three lines from the former form (name, owner, MAX) could otherwise
+        # silently set the owner's ID as MAX and the MAX group as Telegram.
+        if configuration.user_id(parts[1]) and all(configuration.chat_id(s.strip()) for s in parts[2].split(",")):
+            raise ValueError("ID владельца больше не нужен. Во второй строке укажите группы MAX, "
+                             "в третьей — Telegram. Если ID группы MAX положительный, добавьте перед ним MAX=.")
+        parts[1] = parts[1].removeprefix("MAX=").strip()
+        # Retain old memberships when editing. New teams share the global admins.
+        parts.insert(1, before[1] if before else None)
+    return _normalized_settings(parts, sid, before)
 
 
 def validate_settings(values, sid, before):
@@ -772,11 +870,17 @@ def validate_settings(values, sid, before):
 
     changed = {field for index, field in enumerate(FIELDS) if before is None or values[index] != before[index]}
     _, owner, _, telegram = values
+    if only_global_admins() and before is not None and "owner" in changed:
+        raise ValueError("Настройки изменились. Откройте пространство заново.")
+    if owner is None and not only_global_admins():
+        raise ValueError("Для этого пространства нужно настроить MAX_ADMINS.")
     if "tg_channel" in changed and telegram and not os.getenv("TG_TOKEN", "").strip():
         raise ValueError("Для группы Telegram сначала подключите TG_TOKEN в .env. Без Telegram укажите «-».")
     db = root().db
     primary = configured_root(db)
-    if "owner" in changed or sid == 0 and primary is None:
+    # The first save of space 0 may reuse an existing global admin from .env.
+    shared_admin = only_global_admins() and global_admin(owner)
+    if owner and not shared_admin and ("owner" in changed or sid == 0 and primary is None):
         if sid != 0 and primary and owner == primary["owner"]:
             raise ValueError("Этот владелец уже привязан к основному пространству. Укажите другого владельца.")
         if sid == 0 and db.execute("SELECT 1 FROM workspaces WHERE owner=? LIMIT 1", (owner,)).fetchone():
@@ -821,8 +925,7 @@ def settings_card(sid):
     if sid and row["state"] == "ready":
         buttons.append([("🗃 Архивировать пространство", f"m:space_archive:{sid}")])
     buttons.append([("← Команды и люди", "m:spaces")])
-    return (f"Пространство: {row['name']}\nВладелец MAX: {row['owner']}\n"
-            f"Группы MAX: {row['max_channel']}\nГруппы Telegram: {row['tg_channel'] or 'не подключена'}", buttons)
+    return "Пространство: " + _workspace_details(*settings_values(row)), buttons
 
 
 async def check_telegram_channel(sid: int, channel: str | None) -> tuple[str, int | None]:
@@ -975,6 +1078,10 @@ async def settings_input(adapter, uid, text):
         await adapter.send_menu(uid, *settings_card(saved["sid"]))
         return True
     field = saved.get("field")
+    if field == "owner" and only_global_admins():
+        settings_state().pop(key, None)
+        await adapter.send_menu(uid, *settings_card(saved["sid"]))
+        return True
     try:
         if field:
             values = saved["before"][:]
@@ -993,8 +1100,7 @@ async def settings_input(adapter, uid, text):
         old, new = saved["before"][index], values[index]
         text = f"{FIELD_LABELS[field]} в пространстве №{saved['sid']}\nБыло: {old or '—'}\nСтанет: {new or '—'}"
     else:
-        text = (f"Сохранить настройки?\nНазвание: {name}\nВладелец MAX: {owner}\n"
-                f"Группа MAX: {maximum}\nГруппа Telegram: {telegram or 'не подключена'}")
+        text = "Сохранить настройки?\nНазвание: " + _workspace_details(name, owner, maximum, telegram)
     if owner != saved["before"][1]:
         text += ("\n\nПри смене владельца прежний владелец потеряет доступ к пространству. "
                  "Остальные участники и главные администраторы сохранят свои права.")
@@ -1132,8 +1238,8 @@ def _apply_workspace_bindings(space, old_owner, values, new_tg):
     ad = space.memory["ADAPTERS"]["max"]
     ad.channel = values[2]
     if space.id:
-        ad.base_admins = list(dict.fromkeys([*global_admin_ids(), values[1]]))
-        ad.base_approvers, ad.base_employees = [values[1]], [values[1]]
+        members, ad.base_admins = _team_access(values[1])
+        ad.base_approvers, ad.base_employees = members, members[:]
     else:
         root().name, root().owner = values[:2]
         ad.base_admins = list(dict.fromkeys([*ad.global_admins, values[1]]))
@@ -1171,17 +1277,18 @@ async def settings_menu(adapter, uid, payload, parts):
     if not row:
         return "Пространство не найдено.", None
     if parts[1] == "space_fields":
-        rows = [[(label, f"m:space_edit:{sid}:{field}")] for field, label in FIELD_LABELS.items()]
+        rows = [[(label, f"m:space_edit:{sid}:{field}")] for field, label in FIELD_LABELS.items()
+                if field != "owner" or not only_global_admins()]
         return f"Что изменить в «{row['name']}»?", rows + [[("← К пространству", f"m:space:{sid}")]]
     field = parts[3] if len(parts) == 4 else None
-    if field is not None and field not in FIELDS:
+    if field is not None and (field not in FIELDS or field == "owner" and only_global_admins()):
         return "Настройка не найдена.", None
     select_for_user(uid, 0)
     settings_state()[(adapter.name, str(uid))] = {
         "sid": sid, "before": settings_values(row), "waiting": True, "field": field,
     }
     text, _ = settings_card(sid)
-    prompt = FIELD_PROMPTS[field] if field else INPUT_HELP
+    prompt = FIELD_PROMPTS[field] if field else input_help()
     return text + "\n\n" + prompt, core.input_rows(adapter, uid)
 
 
@@ -1271,7 +1378,7 @@ async def apply_lifecycle(saved):
         await close_space(space)
     else:
         try:
-            values = parse_settings("\n".join(value or "-" for value in settings_values(row)), sid)
+            values = _normalized_settings(settings_values(row), sid, None)
             if values[3]:
                 values[3] = await _resolve_telegram_channels(values[3])
                 current = archived_record(sid)
@@ -1364,7 +1471,6 @@ async def create_input(adapter, uid, text):
     if update_in_progress():
         await adapter.notify(uid, "Обновление ещё проверяется. Повторите создание пространства через пару минут.")
         return True
-    existing = root().db.execute("SELECT * FROM workspaces WHERE owner=?", (parts[1],)).fetchone()
     if parts[3]:
         try:
             parts[3] = await _resolve_telegram_channels(parts[3])
@@ -1375,6 +1481,18 @@ async def create_input(adapter, uid, text):
         if update_in_progress():
             await adapter.notify(uid, "Обновление ещё проверяется. Повторите создание пространства через пару минут.")
             return True
+    if str(uid) not in WAITING_CREATE or not global_admin(uid):
+        return True
+    if parts[1] is None:
+        # SQLite permits multiple NULLs in the existing UNIQUE(owner) column.
+        # An exact replay must reopen the same failed setup, not allocate a new DB.
+        existing = root().db.execute(
+            "SELECT * FROM workspaces WHERE owner IS NULL AND name=? AND max_channel=? AND tg_channel IS ?",
+            (parts[0], parts[2], parts[3])).fetchone()
+        if existing and existing["state"] != "failed":
+            await adapter.notify(uid, "Пространство с таким названием и группами уже есть. Укажите другое название.")
+            return True
+    else:
         existing = root().db.execute("SELECT * FROM workspaces WHERE owner=?", (parts[1],)).fetchone()
     if existing and existing["state"] == "failed" and settings_values(existing) == parts:
         sid = existing["id"]
@@ -1392,10 +1510,16 @@ async def create_input(adapter, uid, text):
     except Exception as exc:
         root().db.execute("UPDATE workspaces SET state='failed',error=? WHERE id=?", (core.err(exc)[:200], sid))
         root().db.commit()
-        await adapter.notify(uid, "Не удалось подготовить пространство. После устранения ошибки отправьте те же четыре строки для повторной попытки.")
+        await adapter.notify(uid, "Не удалось подготовить пространство. После устранения ошибки отправьте те же строки ещё раз.")
         return True
     WAITING_CREATE.discard(str(uid))
     core.refresh_people(root().adapters["max"])
+    if parts[1] is None:
+        text, rows = settings_card(sid)
+        rows.append([("➕ Создать ещё одно пространство", "m:space_add")])
+        await adapter.send_menu(uid, "Пространство создано. Добавьте участников через «Люди». "
+                                "Проверьте права бота в группах.\n\n" + text, rows)
+        return True
     await adapter.send_menu(uid, "Пространство создано. Бот должен иметь право публикации в каждой указанной группе.\n" + view()[0], view()[1])
     try:
         with enter(space):
@@ -1432,7 +1556,11 @@ async def member_input(adapter, uid, text):
     await adapter.send_menu(uid, "Человек добавлен в это пространство.", core.menu_for(adapter, uid))
     try:
         name = CURRENT.get().name if CURRENT.get() else root().name if INSTALLED else "Основное"
-        await adapter.send_menu(parts[0], f"Вы добавлены в пространство «{name}». Отправьте материал с подписью.", None)
+        if only_global_admins() and len(submission_teams(parts[0])) > 1:
+            prompt, rows = submission_menu(parts[0])
+            await adapter.send_menu(parts[0], f"Вы добавлены в пространство «{name}». {prompt}", rows)
+        else:
+            await adapter.send_menu(parts[0], f"Вы добавлены в пространство «{name}». Отправьте материал с подписью.", None)
     except Exception:
         await adapter.notify(uid, "Приветствие не доставлено. Попросите человека открыть чат с ботом.")
     return True
