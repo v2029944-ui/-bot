@@ -107,7 +107,7 @@ def preview(uid, form):
     try:
         values = _values(form)
     except ValueError as exc:
-        return listing(uid, form, notice=str(exc))
+        return listing(uid, form, notice=core.err(exc))
     if values == form["before"]:
         return listing(uid, form, notice="Выбор не изменился.")
     chats = catalog()[2]
@@ -140,7 +140,7 @@ async def apply(adapter, uid, form):
         if sid is None:
             return spaces.created_card(spaces.create_record(values).id)
     except ValueError as exc:
-        return listing(uid, form, notice=str(exc))
+        return listing(uid, form, notice=core.err(exc))
     # Same conflict, publication and provisioning guards as the manual edit form.
     payload = f"m:space_save:{sid}:{secrets.token_urlsafe(12)}"
     spaces.settings_state()[("max", uid)] = {"sid": sid, "before": before, "values": values, "payload": payload}
