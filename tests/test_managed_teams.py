@@ -7,7 +7,7 @@ from test_admin_menu_button import Api, buttons
 from test_navigation_audit import message
 from test_restart_navigation import callback, connect
 from test_review_media import handoff
-from test_workspace_settings import create, preview, seed_service_only
+from test_workspace_settings import create, preview, seed_legacy_archive, seed_service_only
 from test_workspace_settings import runtime as runtime
 
 import core
@@ -84,10 +84,10 @@ def test_edit_restore_and_old_owner_buttons(managed):
     assert "сохранены" in run(core.on_menu(ad, "1", save))[0]
     assert spaces.OPEN[sid].memory["ADAPTERS"]["max"].allowed == {"1", "2"}
     add_member(spaces.OPEN[sid], "77")
-    for action in ("archive", "restore"):
-        _, rows = run(core.on_menu(ad, "1", f"m:space_{action}:{sid}"))
-        result, _ = run(core.on_menu(ad, "1", rows[0][0][1]))
-        assert (sid in spaces.OPEN) == (action == "restore"), result
+    run(seed_legacy_archive(sid))
+    _, rows = run(core.on_menu(ad, "1", f"m:space_restore:{sid}"))
+    result, _ = run(core.on_menu(ad, "1", rows[0][0][1]))
+    assert sid in spaces.OPEN, result
     assert spaces.settings_values(spaces.settings_record(sid)) == ["Север 2", None, "-101,-102", None]
     assert spaces.OPEN[sid].memory["ADAPTERS"]["max"].allowed == {"1", "2", "77"}
 
@@ -225,8 +225,7 @@ def test_archived_selection_requires_confirming_another_team(managed):
     spaces.select_for_user("77", first.id)
     old = f"w:0:m:send_team:{first.id}"
     run(ad.handle(callback(77, old)))
-    _, rows = run(core.on_menu(ad, "1", f"m:space_archive:{first.id}"))
-    run(core.on_menu(ad, "1", rows[0][0][1]))
+    run(seed_legacy_archive(first.id))
     assert first.id not in spaces.OPEN
     photo = message("Материал", 77, photo=True)
     assert spaces.stamp(photo)["message"]["_workspace_selection_required"]

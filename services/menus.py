@@ -21,7 +21,7 @@ SERVICE_ACTIONS = {"service", "video_model", "video_model_set", *video_analysis.
 MANAGEMENT_ACTIONS = {
     "admin", "menu", "status", "check_llm", "inbox", "inretry", "upd", "updgo", "channels",
     "spaces", "space_add", "space", "space_fields", "space_edit", "space_save", "space_check",
-    "spaces_archive", "space_archive", "space_restore", "space_apply", "unassigned", *SERVICE_ACTIONS,
+    "spaces_archive", "space_delete", "space_delete_archived", "space_restore", "space_apply", "unassigned", *SERVICE_ACTIONS,
 }
 COMMON_RULE_ACTIONS = {"common_rules", "common_rules_set", "common_rule_set", "common_add", "common_del",
                        "common_prompt", "common_prompt_edit", "common_prompt_set"}
@@ -381,7 +381,7 @@ async def _navigation_menu(adapter, uid, act, parts, payload):
         return "Отправьте ID человека в MAX. Он будет добавлен как участник.", input_rows(adapter, uid)
     if act in ("space", "space_fields", "space_edit"):
         return await spaces.settings_menu(adapter, uid, payload, parts)
-    if act in ("spaces_archive", "space_archive", "space_restore"):
+    if act in ("spaces_archive", "space_delete", "space_delete_archived", "space_restore", "space_archive"):
         return await spaces.lifecycle_menu(adapter, uid, payload, parts)
     if act in ("spaces", "space_add"):
         if spaces.active_id() != 0 or not spaces.global_admin(uid):
