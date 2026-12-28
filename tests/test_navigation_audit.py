@@ -234,11 +234,12 @@ def test_old_sender_callback_retires_private_keyboard_without_opening_menu(runti
 
 def test_configured_global_admins_override_owner_and_legacy_admin_roles(runtime, monkeypatch):
     ad, messages = runtime
+    # Existing team from before MAX_ADMINS was enabled. Its owner keeps membership.
+    sid = create(ad)["id"]
+    run(spaces.close())
     ad.global_admin_only = True
-    space = spaces.get(create(ad)["id"])
+    space = spaces.get(sid)
     own = space.memory["ADAPTERS"]["max"]
-    welcome = next(message for message in messages if message[0] == "11")
-    assert welcome[2] is None
     monkeypatch.setattr(max_.Max, "call", AsyncMock(return_value={}))
     with spaces.enter(space):
         core._add_person(own, "77", "Прежний администратор", "adm")

@@ -191,10 +191,13 @@ def menu_for(adapter: core.Adapter, uid) -> list:
     if not core.is_admin(adapter, uid):
         return []
     if spaces.INSTALLED and core.is_global_admin(adapter, uid):
-        return [[(REVIEW_ALL_BUTTON, "m:pending:all:0")],
+        rows = [[(REVIEW_ALL_BUTTON, "m:pending:all:0")],
                 [("👥 Команды и люди", "m:spaces")],
                 [("📝 Общие правила", "m:common_rules")],
                 [("🛠 Обслуживание", "m:service")]]
+        if spaces.only_global_admins() and len(spaces.submission_teams(uid)) > 1:
+            rows.insert(2, [("📥 Куда отправлять материалы", "m:send_teams:0")])
+        return rows
     return workspace_menu(adapter, uid)
 
 
@@ -291,6 +294,8 @@ async def people_menu(adapter: core.Adapter, act: str, parts: list[str], uid: st
     if protected and act in ("pset", "prole", "proleok", "pdel", "pdelok"):
         person_id = target if act in ("prole", "proleok") else arg
         if person_id in core._base_admins(adapter):
+            if global_only:
+                return "Это защищённый аккаунт. Администраторы задаются в MAX_ADMINS.", [[("← Люди", "m:people")]]
             return "Это защищённый владелец или главный администратор. Владелец меняется в настройках пространства, MAX_ADMINS — в .env.", [[("← Люди", "m:people")]]
     if act == "people":
         page = int(arg) if arg.isascii() and arg.isdigit() and len(arg) < 8 else 0

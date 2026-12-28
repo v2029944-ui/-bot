@@ -1384,6 +1384,8 @@ class Max(core.Adapter):
                 if core.is_admin(self, uid):
                     title = "Управление ботом" if spaces.INSTALLED and core.is_global_admin(self, uid) else "Меню администратора"
                     await self.send_notice_menu(uid, title, core.menu_for(self, uid))
+                elif spaces.only_global_admins() and len(spaces.submission_teams(uid)) > 1:
+                    await self.send_notice_menu(uid, *spaces.submission_menu(uid), global_menu=True)
                 elif not core.quiet(self, uid):
                     await self.notify(uid, self.HELLO)
             elif kind == "message_created":
@@ -1421,7 +1423,8 @@ class Max(core.Adapter):
             text = body["text"].strip()
             command = text.split(maxsplit=1)[0].split("@")[0].lower() if text else ""
             token = _NAV.set({"uid": str(uid), "sent_menu": False,
-                              "global_menu": spaces.global_admin(uid) and not spaces.active_id(),
+                              "global_menu": (spaces.global_admin(uid) and not spaces.active_id()
+                                              or command == "/team" and spaces.only_global_admins()),
                               "keep_team_menu": command == "/status"})
             try:
                 if await core.on_text(self, uid, body["text"]):
@@ -1536,6 +1539,10 @@ class Max(core.Adapter):
         if spaces.in_management_only():
             unassigned.remember(self, sender)
         if m.get("_workspace_selection_required"):
+            if spaces.only_global_admins() and spaces.submission_teams(uid):
+                text, rows = spaces.submission_menu(uid)
+                return await self.send_notice_menu(uid, text + "\nМатериал пока не отправлен. "
+                                                   "После выбора пришлите его ещё раз.", rows, global_menu=True)
             return await self.notify(uid, "Прежнее пространство в архиве. Попросите администратора назначить рабочую команду.")
         body = m.get("body") or {}
         atts = body.get("attachments") or []
